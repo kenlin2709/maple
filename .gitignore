@@ -3,6 +3,10 @@
 !/.gitignore
 !/requirements.txt
 
+# buy.py / feed.py
+!/buy.py
+!/feed.py
+
 # keep_x.py / spawn_guard.py
 !/keep_x.py
 !/spawn_guard.py
