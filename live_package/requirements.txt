@@ -1,0 +1,6 @@
+# 先按显卡装好 PyTorch（见 使用说明.txt 第 2 步），再运行: pip install -r requirements.txt
+# 下面是本机测试通过的版本
+ultralytics==8.4.211
+opencv-python==5.0.0.93
+numpy==2.2.0
+pillow==13.0.0

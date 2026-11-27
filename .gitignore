@@ -7,8 +7,8 @@
 !/buy.py
 !/feed.py
 
-# 在用的 live.py（自带模型和依赖的打包版）
-!/live_package.zip
+# 在用的 live.py（live_package/ 自带模型和依赖）
+!/live_package/
 
 # keep_x.py / spawn_guard.py
 !/keep_x.py
@@ -23,4 +23,3 @@
 
 __pycache__/
 *.zip
-!/live_package.zip

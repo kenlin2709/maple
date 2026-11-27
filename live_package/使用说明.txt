@@ -1,0 +1,52 @@
+谎言探测仪 自动跟随 —— 使用说明
+=================================
+
+一、文件（都放在同一个文件夹里，缺一不可）
+  live.py          主程序
+  yolotrack.py     跟踪逻辑
+  stack.py         把连续几帧叠起来给模型看
+  gdigrab.py       快速截屏
+  t5_best.pt       训练好的模型
+  start_tpl2.png   游戏底部"移动鼠标跟随逐渐透明的图形。"那行字，用来认出游戏
+  requirements.txt 依赖清单
+
+二、安装（新电脑上做一次）
+  1. 装 Python 3.11（64 位），安装时勾选 "Add Python to PATH"。
+  2. 装 PyTorch（必须先装，且要装显卡版）：
+     - 有 NVIDIA 显卡（推荐）：
+         pip install torch==2.5.1 torchvision==0.20.1 --index-url https://download.pytorch.org/whl/cu121
+       （需要较新的 NVIDIA 驱动；本机驱动 536 / CUDA 12.2 可用。驱动更新的电脑也可以用 cu124 等更新版本）
+     - 没有 NVIDIA 显卡：
+         pip install torch torchvision
+       能跑，但用 CPU 识别会慢很多，跟随效果会变差。
+  3. 在这个文件夹里打开命令行，运行：
+         pip install -r requirements.txt
+  4. 检查显卡是否可用：
+         python -c "import torch; print(torch.cuda.is_available())"
+     显示 True 就是用显卡。
+
+三、运行
+  在命令行运行（可以从任何目录运行，用完整路径即可）：
+      python live.py
+  等出现"模型已加载"，然后打开游戏。游戏画面出现就会自动跟随，结束后自动停止。
+
+  按键（全局有效）：
+      Ctrl+F8   手动开始 / 停止跟随
+      Ctrl+F7   先把鼠标放到目标上再按：锁定鼠标下的目标（跟错时纠正）
+      Ctrl+F10  退出
+
+  其他用法：
+      python live.py --region X Y W H   固定游戏画面区域（只是沙色那块，屏幕物理像素）
+      python live.py --select           弹出截图，手动框出游戏画面
+      python live.py --no-erase         不擦除游戏画的绿色准星
+
+四、调试记录
+  运行时会在本文件夹下生成 live_debug\ ：
+      live_log.txt   带时间的运行记录
+      *.jpg          每次开始/停止时的游戏区截图（只截游戏区）
+  出问题时把这个文件夹发回来即可。
+
+五、注意
+  - 屏幕上不要同时放着游戏的录像，录像也会被认成游戏。
+  - 程序会移动鼠标（不会点击）。乱跑时按 Ctrl+F8 停止或 Ctrl+F10 退出。
+  - 内存约占 5 GB（PyTorch 本身），不用时请退出。
