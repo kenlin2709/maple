@@ -1,0 +1,33 @@
+# 只提交能跑 keep_x.py、spawn_guard.py、live.py 的最小文件，其他全部忽略
+/*
+!/.gitignore
+!/requirements.txt
+
+# keep_x.py / spawn_guard.py
+!/keep_x.py
+!/spawn_guard.py
+!/spawn_watch.py
+!/hid_input.py
+!/keep_x_config.json
+!/keep_x_template.png
+!/keep_x_template2.png
+!/keep_x_buff.png
+!/mob_templates/
+
+# live.py（study-recognising-object/yolo_work/live.py）
+!/study-recognising-object/
+/study-recognising-object/*
+!/study-recognising-object/yolo_work/
+/study-recognising-object/yolo_work/*
+!/study-recognising-object/yolo_work/live.py
+!/study-recognising-object/yolo_work/yolotrack.py
+!/study-recognising-object/yolo_work/stack.py
+!/study-recognising-object/yolo_work/start_tpl2.png
+!/study-recognising-object/yolo_work/t5_best.pt
+!/study-recognising-object/learn/
+/study-recognising-object/learn/*
+!/study-recognising-object/learn/screen_faint_tracking.py
+!/study-recognising-object/learn/faint_tracking_demo.py
+
+__pycache__/
+*.zip

@@ -1,0 +1,9 @@
+# 安装：pip install -r requirements.txt
+opencv-python>=4.8
+numpy>=1.24
+pillow>=10.0
+keyboard>=0.13          # 热键（F8/F9…）和按键检测
+pyautogui>=0.9          # 记位置时读鼠标坐标
+pyserial>=3.5           # CH9329 硬件键盘（hid_input.py）
+pydirectinput>=1.0      # 没插 CH9329 时的软件按键
+ultralytics>=8.0        # live.py 的 YOLO 模型（会自动装 torch）
