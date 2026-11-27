@@ -21,21 +21,6 @@
 !/keep_x_buff.png
 !/mob_templates/
 
-# live.py（study-recognising-object/yolo_work/live.py）
-!/study-recognising-object/
-/study-recognising-object/*
-!/study-recognising-object/yolo_work/
-/study-recognising-object/yolo_work/*
-!/study-recognising-object/yolo_work/live.py
-!/study-recognising-object/yolo_work/yolotrack.py
-!/study-recognising-object/yolo_work/stack.py
-!/study-recognising-object/yolo_work/start_tpl2.png
-!/study-recognising-object/yolo_work/t5_best.pt
-!/study-recognising-object/learn/
-/study-recognising-object/learn/*
-!/study-recognising-object/learn/screen_faint_tracking.py
-!/study-recognising-object/learn/faint_tracking_demo.py
-
 __pycache__/
 *.zip
 !/live_package.zip
