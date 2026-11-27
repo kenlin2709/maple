@@ -8,6 +8,7 @@
   gdigrab.py       快速截屏
   t5_best.pt       训练好的模型
   start_tpl2.png   游戏底部"移动鼠标跟随逐渐透明的图形。"那行字，用来认出游戏
+  ok_tpl.png       结束后"成功通过测谎仪的测试"弹窗，用来自动点"确认"
   requirements.txt 依赖清单
 
 二、安装（新电脑上做一次）
@@ -39,14 +40,14 @@
       python live.py --region X Y W H   固定游戏画面区域（只是沙色那块，屏幕物理像素）
       python live.py --select           弹出截图，手动框出游戏画面
       python live.py --no-erase         不擦除游戏画的绿色准星
+      python live.py --no-confirm       结束后不自动点"成功通过测谎仪的测试"弹窗的"确认"
 
 四、调试记录
   运行时会在本文件夹下生成 live_debug\ ：
       live_log.txt   带时间的运行记录
-      *.jpg          每次开始/停止时的游戏区截图（只截游戏区）
   出问题时把这个文件夹发回来即可。
 
 五、注意
   - 屏幕上不要同时放着游戏的录像，录像也会被认成游戏。
-  - 程序会移动鼠标（不会点击）。乱跑时按 Ctrl+F8 停止或 Ctrl+F10 退出。
+  - 程序会移动鼠标；只在结束后弹出"成功通过测谎仪的测试"时点一下"确认"。乱跑时按 Ctrl+F8 停止或 Ctrl+F10 退出。
   - 内存约占 5 GB（PyTorch 本身），不用时请退出。

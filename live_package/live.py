@@ -1,10 +1,11 @@
-"""在真实游戏里运行跟踪：自动找到"谎言探测仪"游戏 -> t5 模型 + 简化跟踪 -> 把鼠标平滑地移到目标上（只移动，不点击）。
+"""在真实游戏里运行跟踪：自动找到"谎言探测仪"游戏 -> t5 模型 + 简化跟踪 -> 把鼠标平滑地移到目标上；结束后自动点"成功通过测谎仪的测试"弹窗的"确认"。
 
 用法:
   python live.py                       全自动：屏幕上出现游戏（沙色岩石画面 + 下方"移动鼠标跟随逐渐透明的图形。"提示）就自动跟随
   python live.py --region X Y W H      固定游戏画面区域（只是沙色那块，物理像素），不自动找
   python live.py --select              弹出截图，手动框出游戏画面（只框沙色那块）
   可选: --weights t5_best.pt   --no-erase（不擦除游戏在鼠标处画的绿色准星；默认会擦掉再识别）
+        --no-confirm（不自动点结束后"成功通过测谎仪的测试"弹窗的"确认"按钮；默认停止后 15 秒内找到就点）
 
 自动：识别到游戏 -> 立刻开始跟随（此时还在倒计时，锁定白色旋转图形）；游戏画面消失 0.5 秒后自动停止，
       把鼠标还给你；游戏画面消失过一次后，下一局再自动开始（窗口挪了也能重新找到）。
@@ -28,6 +29,28 @@ def key_pressed(vk):       # Ctrl + 这个键：自上次查询以来按过，�
 
 def cursor():
     p = wintypes.POINT(); U.GetCursorPos(ctypes.byref(p)); return p.x, p.y
+
+# ---- SendInput：像真实鼠标一样注入"移动"事件（绝对坐标，覆盖多显示器的虚拟桌面） ----
+class _MOUSEINPUT(ctypes.Structure):
+    _fields_ = [("dx", wintypes.LONG), ("dy", wintypes.LONG), ("mouseData", wintypes.DWORD),
+                ("dwFlags", wintypes.DWORD), ("time", wintypes.DWORD), ("dwExtraInfo", ctypes.c_size_t)]
+class _INPUT(ctypes.Structure):
+    class _U(ctypes.Union):
+        _fields_ = [("mi", _MOUSEINPUT)]
+    _anonymous_ = ("u",)
+    _fields_ = [("type", wintypes.DWORD), ("u", _U)]
+U.SendInput.argtypes = (wintypes.UINT, ctypes.POINTER(_INPUT), ctypes.c_int)
+U.SendInput.restype = wintypes.UINT
+_MOVE_FLAGS = 0x0001 | 0x8000 | 0x4000      # MOVE | ABSOLUTE | VIRTUALDESK
+
+def move_to(x, y):
+    """把鼠标移到物理像素坐标 (x, y)（虚拟桌面坐标，和 GetCursorPos / 截屏一致）。"""
+    vx, vy, vw, vh = (U.GetSystemMetrics(i) for i in (76, 77, 78, 79))
+    # Windows 按 floor(n * vw / 65536) 把归一化坐标映射回像素，取上整保证落在目标像素上
+    nx = (-(-(int(x) - vx) * 65536 // vw)); ny = (-(-(int(y) - vy) * 65536 // vh))
+    inp = _INPUT(type=0)                     # INPUT_MOUSE
+    inp.mi = _MOUSEINPUT(max(0, min(nx, 65535)), max(0, min(ny, 65535)), 0, _MOVE_FLAGS, 0, 0)
+    U.SendInput(1, ctypes.byref(inp), ctypes.sizeof(_INPUT))
 
 class HumanMouse:
     """后台线程（约 250 次/秒）把鼠标平滑地带向跟踪器给的目标点，像人手：
@@ -72,7 +95,7 @@ class HumanMouse:
                 self.p += self.v * dt
                 self.n += -self.n * dt / 0.15 + self.jit * np.sqrt(2 * dt / 0.15) * np.random.randn(2)   # 手抖
                 x, y = self.p + self.n
-            U.SetCursorPos(int(round(x)), int(round(y)))
+            move_to(int(round(x)), int(round(y)))
 
 def is_play(f):    # 游戏画面（沙色岩石背景）
     m = f.reshape(-1, 3).mean(0); return m[0] < 85 and m[2] > 140 and m[1] > 110
@@ -123,6 +146,59 @@ class GameFinder:
                 best = max(best, cv2.minMaxLoc(cv2.matchTemplate(bar, T, cv2.TM_CCOEFF_NORMED))[1])
         return best
 
+class ConfirmClicker:
+    """测谎成功后弹出的"成功通过测谎仪的测试……"对话框：找到它，把鼠标像人一样移到右下角的"确认"按钮上并点击。
+    模板 ok_tpl.png 来自用户截图（257x135，按钮中心在 (234,120)）；多尺度匹配（对话框大小可能随分辨率/缩放变化）。"""
+    BTN = (234, 120)
+    def __init__(self, path="ok_tpl.png"):
+        import os
+        T = cv2.imdecode(np.fromfile(os.path.join(os.path.dirname(os.path.abspath(__file__)), path), np.uint8), 1)
+        self.T = cv2.cvtColor(T[4:132, 4:253], cv2.COLOR_BGR2GRAY)     # 去掉截图边缘的背景
+        self.off = (4, 4)
+        self.vx, self.vy = U.GetSystemMetrics(76), U.GetSystemMetrics(77)
+    def find(self, shot=None, thr=0.8):
+        """返回按钮中心（屏幕物理坐标）和匹配分数；没找到返回 None"""
+        S = shot if shot is not None else cv2.cvtColor(np.asarray(ImageGrab.grab(all_screens=True).convert("RGB")), cv2.COLOR_RGB2BGR)
+        G = cv2.cvtColor(S, cv2.COLOR_BGR2GRAY); k = 2
+        g = cv2.resize(G, None, fx=1 / k, fy=1 / k, interpolation=cv2.INTER_AREA); best = (0, None, None)
+        for sc in np.exp(np.linspace(np.log(0.6), np.log(2.2), 19)):       # 粗搜：缩小 2 倍
+            T = cv2.resize(self.T, None, fx=sc / k, fy=sc / k, interpolation=cv2.INTER_AREA)
+            if T.shape[0] > g.shape[0] or T.shape[1] > g.shape[1] or T.shape[1] < 40: continue
+            _, v, _, p = cv2.minMaxLoc(cv2.matchTemplate(g, T, cv2.TM_CCOEFF_NORMED))
+            if v > best[0]: best = (v, sc, p)
+        self.last = best[0]
+        if best[0] < thr - 0.15: return None
+        v0, sc0, (px, py) = best; best = (0, None, None)
+        for sc in sc0 * np.linspace(0.95, 1.05, 5):                         # 细搜：全分辨率、只在附近
+            T = cv2.resize(self.T, None, fx=sc, fy=sc, interpolation=cv2.INTER_AREA if sc < 1 else cv2.INTER_CUBIC)
+            x0, y0 = max(px * k - 12, 0), max(py * k - 12, 0)
+            R = G[y0:y0 + T.shape[0] + 24, x0:x0 + T.shape[1] + 24]
+            if R.shape[0] < T.shape[0] or R.shape[1] < T.shape[1]: continue
+            _, v, _, p = cv2.minMaxLoc(cv2.matchTemplate(R, T, cv2.TM_CCOEFF_NORMED))
+            if v > best[0]: best = (v, sc, (x0 + p[0], y0 + p[1]))
+        if best[1] is None: return None
+        v, sc, (x, y) = best; self.last = v
+        if v < thr: return None
+        bx = x + (self.BTN[0] - self.off[0]) * sc; by = y + (self.BTN[1] - self.off[1]) * sc
+        return int(self.vx + bx), int(self.vy + by), v, sc
+
+def click_left():
+    """SendInput 注入左键按下 / 抬起（和移动用同一种方式）"""
+    for fl in (0x0002, 0x0004):            # LEFTDOWN, LEFTUP
+        inp = _INPUT(type=0); inp.mi = _MOUSEINPUT(0, 0, 0, fl, 0, 0)
+        U.SendInput(1, ctypes.byref(inp), ctypes.sizeof(_INPUT))
+        if fl == 0x0002: time.sleep(np.random.uniform(0.06, 0.12))
+
+def press_button(hm, x, y, sc):
+    """像人一样把鼠标移到按钮上（按钮内随机一点），停一下再点"""
+    tx = x + np.random.uniform(-6, 6) * sc; ty = y + np.random.uniform(-3, 3) * sc
+    hm.start(); hm.set_target(tx, ty); t0 = time.perf_counter()
+    while time.perf_counter() - t0 < 2.0:
+        cx, cy = cursor()
+        if np.hypot(cx - tx, cy - ty) < 3 and np.hypot(*hm.v) < 30: break
+        time.sleep(0.01)
+    time.sleep(np.random.uniform(0.12, 0.3)); hm.stop(); click_left()
+
 def make_grab(X, Y, W, H):
     grab = lambda: cv2.cvtColor(np.asarray(ImageGrab.grab(bbox=(X, Y, X + W, Y + H), all_screens=True).convert("RGB")), cv2.COLOR_RGB2BGR)
     try:   # GDI 截屏快 3 倍（借用主脚本里的实现）；不可用就用 PIL
@@ -149,10 +225,6 @@ def log(*a, **k):
     print(f"[{ts}] {msg}", flush=True)
     os.makedirs(LOGDIR, exist_ok=True)
     with open(os.path.join(LOGDIR, "live_log.txt"), "a", encoding="utf-8") as fh: fh.write(f"[{datetime.date.today()} {ts}] {msg}" + chr(10))
-def snap(name, f):
-    """只存游戏区画面（746x498）到 live_debug/"""
-    os.makedirs(LOGDIR, exist_ok=True)
-    cv2.imwrite(os.path.join(LOGDIR, datetime.datetime.now().strftime("%H%M%S_") + name + ".jpg"), f, [cv2.IMWRITE_JPEG_QUALITY, 85])
 def mbgr(f): return "BGR(" + ",".join(f"{v:.0f}" for v in f.reshape(-1, 3).mean(0)) + ")"
 
 def main():
@@ -161,6 +233,7 @@ def main():
     ap.add_argument("--select", action="store_true")
     ap.add_argument("--weights", default="t5_best.pt")
     ap.add_argument("--no-erase", action="store_true")
+    ap.add_argument("--no-confirm", action="store_true", help='不自动点测谎成功弹窗的"确认"')
     a = ap.parse_args()
     if not os.path.isabs(a.weights) and not os.path.exists(a.weights):   # 模型默认在脚本旁边，从哪个目录运行都行
         a.weights = os.path.join(os.path.dirname(os.path.abspath(__file__)), a.weights)
@@ -169,7 +242,7 @@ def main():
     SimpleYoloTracker.MASK_R = 20   # 游戏画的绿色准星半径约 16 px（746 尺度），留点余量
     f0 = np.zeros((OH, OW, 3), np.uint8)
     trk = SimpleYoloTracker(f0, a.weights); model = trk.m
-    hm = HumanMouse(); finder = GameFinder()
+    hm = HumanMouse(); finder = GameFinder(); okc = ConfirmClicker()
     region = None; grab = None
     def set_region(r):
         nonlocal region, grab
@@ -183,7 +256,7 @@ def main():
     log("Ctrl+F8 手动开始/停止   Ctrl+F7 锁定鼠标下的目标   Ctrl+F10 退出", flush=True)
     for k in (VK_F7, VK_F8, VK_F10): U.GetAsyncKeyState(k)
     follow = False; need_gone = False; notplay = 0; n = 0; t_fps = time.perf_counter(); t_scan = 0
-    recent = collections.deque(maxlen=20); t_begin = 0.0; nfr = 0; snap_start = False
+    recent = collections.deque(maxlen=20); t_stop = -1e9; t_ok = 0; ok_tries = 0; ok_best = 0.0; ok_reported = True; t_begin = 0.0; nfr = 0; snap_start = False; grab_fail = False
     def begin(msg):
         nonlocal trk, follow, notplay, n, t_fps, t_begin, nfr, snap_start
         trk = SimpleYoloTracker(f0, a.weights, model=model); hm.start(); follow = True; notplay = 0
@@ -191,7 +264,7 @@ def main():
     while True:
         if key_pressed(VK_F10): break
         if key_pressed(VK_F8):
-            if follow: follow = False; hm.stop(); need_gone = True; log(f"已停止跟随（手动，跟了 {time.perf_counter() - t_begin:.1f} 秒，{nfr} 帧）")
+            if follow: follow = False; hm.stop(); need_gone = True; t_stop = time.perf_counter(); ok_tries = 0; ok_best = 0.0; ok_reported = False; log(f"已停止跟随（手动，跟了 {time.perf_counter() - t_begin:.1f} 秒，{nfr} 帧）")
             elif region is None: log("还没找到游戏画面：等游戏出现，或用 --region / --select", flush=True)
             else: begin("手动开始，跟随中")
         if key_pressed(VK_F7) and region is not None:   # 手动锁定：目标 = 现在鼠标所在的位置
@@ -203,26 +276,47 @@ def main():
             else: log("Ctrl+F7：鼠标不在游戏画面里", flush=True)
         # 没在跟随时：每 0.3 秒找一次游戏画面，找到就自动开始（上一局结束后要先等画面消失）
         if not follow:
+            # 停止后 15 秒内：每 0.4 秒找一次"成功通过测谎仪的测试"弹窗，找到就点"确认"（最多点 3 次）
+            if not a.no_confirm and time.perf_counter() - t_stop < 15 and ok_tries < 3 and time.perf_counter() - t_ok > 0.4:
+                t_ok = time.perf_counter(); okc.last = 0.0
+                try: shot = cv2.cvtColor(np.asarray(ImageGrab.grab(all_screens=True).convert("RGB")), cv2.COLOR_RGB2BGR); hit = okc.find(shot)
+                except OSError: shot = None; hit = None
+                if shot is not None: ok_best = max(ok_best, okc.last)
+                if hit:
+                    bx, by, v, sc = hit; ok_tries += 1
+                    log(f'找到测谎成功弹窗（匹配 {v:.2f}，缩放 {sc:.2f}），点"确认" ({bx},{by})')
+                    time.sleep(np.random.uniform(0.3, 0.7)); press_button(hm, bx, by, sc); t_ok = time.perf_counter() + 0.6
+            elif not a.no_confirm and not ok_reported and time.perf_counter() - t_stop >= 15:
+                ok_reported = True
+                if ok_tries == 0:   # 诊断：15 秒内没找到弹窗 -> 只在日志里记下最高匹配分数
+                    log(f'停止后 15 秒内没找到"成功通过测谎仪的测试"弹窗（最高匹配 {ok_best:.2f}，要 0.80）')
             if time.perf_counter() - t_scan > 0.3:
                 t_scan = time.perf_counter()
-                if fixed: r = region if is_play(cv2.resize(grab(), (OW, OH), interpolation=cv2.INTER_AREA)) else None
-                else: r = finder.find()
+                try:
+                    if fixed: r = region if is_play(cv2.resize(grab(), (OW, OH), interpolation=cv2.INTER_AREA)) else None
+                    else: r = finder.find()
+                    if grab_fail: log("截屏恢复正常"); grab_fail = False
+                except OSError as e:   # 锁屏 / UAC 弹窗 / 屏幕关闭时 Windows 不让截屏：等一下再试，不退出
+                    if not grab_fail: log(f"截屏失败（{e}；锁屏、权限弹窗、屏幕关闭时会这样），每秒重试……")
+                    grab_fail = True; t_scan = time.perf_counter() + 0.7; continue
                 if r is None: need_gone = False
                 elif not need_gone: set_region(r); begin("识别到游戏，自动跟随中")
             if not follow: time.sleep(0.01); continue
         X, Y, W, H = region
-        f = cv2.resize(grab(), (OW, OH), interpolation=cv2.INTER_AREA)
+        try: f = cv2.resize(grab(), (OW, OH), interpolation=cv2.INTER_AREA)
+        except OSError as e:   # 跟随中截屏失败：当作看不到游戏画面，连续 0.5 秒就自动停止
+            if not grab_fail: log(f"截屏失败（{e}），重试……")
+            grab_fail = True; notplay += 1; time.sleep(0.03)
+            if notplay > 15: follow = False; hm.stop(); need_gone = True; log("截屏一直失败，已停止跟随")
+            continue
         t = time.perf_counter()
         nfr += 1; recent.append((t, f, is_play(f)))
-        if snap_start: snap("start", f); log(f"开始后第一帧 {mbgr(f)} 游戏画面={is_play(f)}"); snap_start = False
+        if snap_start: log(f"开始后第一帧 {mbgr(f)} 游戏画面={is_play(f)}"); snap_start = False
         notplay = 0 if is_play(f) else notplay + 1      # 自动停止：游戏画面消失（结算/关闭/挪走）0.5 秒
         if notplay > 15:
-            follow = False; hm.stop(); need_gone = True
+            follow = False; hm.stop(); need_gone = True; t_stop = t; ok_tries = 0; ok_best = 0.0; ok_reported = False
             log(f"游戏画面消失，已停止跟随（跟了 {t - t_begin:.1f} 秒，{nfr} 帧）")
-            last_ok = [x for x in recent if x[2]]
-            if last_ok: snap("stop_lastplay", last_ok[-1][1])
-            snap("stop_first_missing", recent[-16][1] if len(recent) >= 16 else recent[0][1]); snap("stop_last", f)
-            log("停止前最后几帧颜色: " + " ".join(mbgr(x[1]) for x in list(recent)[-16::5]) + f"  截图存在 {LOGDIR}")
+            log("停止前最后几帧颜色: " + " ".join(mbgr(x[1]) for x in list(recent)[-16::5]) + f"  日志在 {LOGDIR}")
             continue
         mouse = None
         if not a.no_erase:   # 游戏在鼠标处画绿色准星；鼠标在目标上时会盖住目标 -> 识别前擦掉
