@@ -6,6 +6,7 @@
   python live.py --select              弹出截图，手动框出游戏画面（只框沙色那块）
   可选: --weights t5_best.pt   --no-erase（不擦除游戏在鼠标处画的绿色准星；默认会擦掉再识别）
         --no-confirm（不自动点结束后"成功通过测谎仪的测试"弹窗的"确认"按钮；默认停止后 15 秒内找到就点）
+        --no-record（不录像；默认每局录到 live_debug/rec_*.avi，保留最近 30 个）
 
 自动：识别到游戏 -> 立刻开始跟随（此时还在倒计时，锁定白色旋转图形）；游戏画面消失 0.5 秒后自动停止，
       把鼠标还给你；游戏画面消失过一次后，下一局再自动开始（窗口挪了也能重新找到）。
@@ -203,9 +204,22 @@ def make_grab(X, Y, W, H):
     grab = lambda: cv2.cvtColor(np.asarray(ImageGrab.grab(bbox=(X, Y, X + W, Y + H), all_screens=True).convert("RGB")), cv2.COLOR_RGB2BGR)
     try:   # GDI 截屏快 3 倍（借用主脚本里的实现）；不可用就用 PIL
         from gdigrab import GdiGrabber
-        gg = GdiGrabber((X, Y, W, H)); ref = grab(); g1 = gg.grab()
-        if g1.shape == ref.shape and np.abs(g1.astype(int) - ref).mean() < 3: return gg.grab
-    except Exception as e: print("GDI 截屏不可用，用 PIL：", e)
+        gg = GdiGrabber((X, Y, W, H))
+        # 游戏画面一直在动（背景岩石滚动、图形旋转）：相隔 17 ms 的两帧逐像素就差约 9，PIL 截一次要 50 ms，
+        # 所以不能逐像素比（会一直误判、退回慢 5 倍的 PIL，帧率只剩 11）。改成比和动不动无关的东西：
+        # 尺寸一样、三个颜色通道的平均值差不多（截错地方颜色会不一样）、不是一片空白、画面在动时 GDI 也在变（没卡住）
+        ref = grab(); g1 = gg.grab(); time.sleep(0.05); ref2 = grab(); g2 = gg.grab()
+        why = None
+        if g1.shape != ref.shape: why = f"尺寸不一样 {g1.shape} vs {ref.shape}"
+        else:
+            dm = float(np.abs(g1.reshape(-1, 3).mean(0) - ref.reshape(-1, 3).mean(0)).max())
+            if dm > 6: why = f"平均颜色差 {dm:.1f}"
+            elif g1.std() < 5: why = "GDI 截到的是一片空白"
+            elif np.median(np.abs(ref2.astype(int) - ref)) > 3 and np.array_equal(g1, g2): why = "画面在动但 GDI 截到的没变（卡住）"
+        if why is None:
+            log("截屏：GDI（快）"); return gg.grab
+        log(f"截屏：GDI 不对（{why}），用 PIL（慢，帧率会低）")
+    except Exception as e: log(f"截屏：GDI 不可用，用 PIL（慢，帧率会低）：{e}")
     return grab
 
 def select_region():
@@ -227,6 +241,57 @@ def log(*a, **k):
     with open(os.path.join(LOGDIR, "live_log.txt"), "a", encoding="utf-8") as fh: fh.write(f"[{datetime.date.today()} {ts}] {msg}" + chr(10))
 def mbgr(f): return "BGR(" + ",".join(f"{v:.0f}" for v in f.reshape(-1, 3).mean(0)) + ")"
 
+import threading, queue
+class Recorder:
+    """把每局跟随的全过程录成视频 live_debug/rec_日期_时间.avi（只录游戏区，746x498）。
+    主循环只把帧放进队列；画标记 + 编码都在后台线程，几乎不影响跟随帧率。队列满了就丢帧（不卡主循环）。
+    画面标记：黄圈 = 模型识别到的候选（数字是置信度），红圈 = 正在跟的目标，蓝十字 = 鼠标实际位置。
+    只保留最近 KEEP 个录像。"""
+    KEEP = 30
+    def __init__(self): self.th = None; self.q = None; self.path = None; self.drop = 0
+    def start(self, fps=12):
+        self.stop()
+        try:
+            os.makedirs(LOGDIR, exist_ok=True)
+            old = sorted(p for p in os.listdir(LOGDIR) if p.startswith("rec_") and p.endswith(".avi"))
+            for p in old[:max(0, len(old) - (self.KEEP - 1))]:
+                try: os.remove(os.path.join(LOGDIR, p))
+                except OSError: pass
+        except OSError: pass
+        self.path = os.path.join(LOGDIR, datetime.datetime.now().strftime("rec_%Y%m%d_%H%M%S.avi"))
+        self.q = queue.Queue(maxsize=200); self.drop = 0
+        self.th = threading.Thread(target=self._run, args=(self.path, fps, self.q), daemon=True); self.th.start()
+    def add(self, f, info):
+        if self.th is None: return
+        try: self.q.put_nowait((f, info))
+        except queue.Full: self.drop += 1
+    def stop(self):
+        """结束录像（不等编码完，后台线程自己写完关闭文件）；返回文件路径"""
+        if self.th is None: return None
+        try: self.q.put(None, timeout=1)
+        except queue.Full: pass
+        self.th = None; return self.path
+    @staticmethod
+    def _run(path, fps, q):
+        vw = cv2.VideoWriter(path, cv2.VideoWriter_fourcc(*"MJPG"), fps, (OW, OH))
+        try:
+            while True:
+                it = q.get()
+                if it is None: break
+                f, d = it; g = f.copy()
+                for x, y, c, *_ in d.get("dets", []):
+                    cv2.circle(g, (int(x), int(y)), 14, (0, 220, 255), 1)
+                    cv2.putText(g, f"{c:.2f}", (int(x) + 15, int(y) - 6), cv2.FONT_HERSHEY_SIMPLEX, 0.4, (0, 220, 255), 1)
+                if d.get("have"): cv2.circle(g, (int(d["x"]), int(d["y"])), 20, (0, 0, 255), 2)
+                if d.get("mouse") is not None:
+                    mx, my = (int(v) for v in d["mouse"])
+                    cv2.drawMarker(g, (mx, my), (255, 80, 0), cv2.MARKER_CROSS, 24, 2)
+                txt = f"{d['el']:6.2f}s  #{d['n']}  miss={d.get('miss', 0)}" + ("" if d.get("play", True) else "  NOT PLAY")
+                cv2.putText(g, txt, (8, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 0, 0), 3)
+                cv2.putText(g, txt, (8, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 1)
+                vw.write(g)
+        finally: vw.release()
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--region", nargs=4, type=int, metavar=("X", "Y", "W", "H"))
@@ -234,6 +299,7 @@ def main():
     ap.add_argument("--weights", default="t5_best.pt")
     ap.add_argument("--no-erase", action="store_true")
     ap.add_argument("--no-confirm", action="store_true", help='不自动点测谎成功弹窗的"确认"')
+    ap.add_argument("--no-record", action="store_true", help="不录像（默认每局录到 live_debug/rec_*.avi）")
     a = ap.parse_args()
     if not os.path.isabs(a.weights) and not os.path.exists(a.weights):   # 模型默认在脚本旁边，从哪个目录运行都行
         a.weights = os.path.join(os.path.dirname(os.path.abspath(__file__)), a.weights)
@@ -242,7 +308,10 @@ def main():
     SimpleYoloTracker.MASK_R = 20   # 游戏画的绿色准星半径约 16 px（746 尺度），留点余量
     f0 = np.zeros((OH, OW, 3), np.uint8)
     trk = SimpleYoloTracker(f0, a.weights); model = trk.m
-    hm = HumanMouse(); finder = GameFinder(); okc = ConfirmClicker()
+    hm = HumanMouse(); finder = GameFinder(); okc = ConfirmClicker(); rec = Recorder()
+    def rec_stop():
+        p = rec.stop()
+        if p: log(f"录像: {p}" + (f"（丢了 {rec.drop} 帧）" if rec.drop else ""))
     region = None; grab = None
     def set_region(r):
         nonlocal region, grab
@@ -261,10 +330,11 @@ def main():
         nonlocal trk, follow, notplay, n, t_fps, t_begin, nfr, snap_start
         trk = SimpleYoloTracker(f0, a.weights, model=model); hm.start(); follow = True; notplay = 0
         n = 0; t_fps = t_begin = time.perf_counter(); nfr = 0; snap_start = True; recent.clear(); log(msg)
+        if not a.no_record: rec.start()
     while True:
         if key_pressed(VK_F10): break
         if key_pressed(VK_F8):
-            if follow: follow = False; hm.stop(); need_gone = True; t_stop = time.perf_counter(); ok_tries = 0; ok_best = 0.0; ok_reported = False; log(f"已停止跟随（手动，跟了 {time.perf_counter() - t_begin:.1f} 秒，{nfr} 帧）")
+            if follow: follow = False; hm.stop(); need_gone = True; t_stop = time.perf_counter(); ok_tries = 0; ok_best = 0.0; ok_reported = False; log(f"已停止跟随（手动，跟了 {time.perf_counter() - t_begin:.1f} 秒，{nfr} 帧）"); rec_stop()
             elif region is None: log("还没找到游戏画面：等游戏出现，或用 --region / --select", flush=True)
             else: begin("手动开始，跟随中")
         if key_pressed(VK_F7) and region is not None:   # 手动锁定：目标 = 现在鼠标所在的位置
@@ -307,7 +377,7 @@ def main():
         except OSError as e:   # 跟随中截屏失败：当作看不到游戏画面，连续 0.5 秒就自动停止
             if not grab_fail: log(f"截屏失败（{e}），重试……")
             grab_fail = True; notplay += 1; time.sleep(0.03)
-            if notplay > 15: follow = False; hm.stop(); need_gone = True; log("截屏一直失败，已停止跟随")
+            if notplay > 15: follow = False; hm.stop(); need_gone = True; log("截屏一直失败，已停止跟随"); rec_stop()
             continue
         t = time.perf_counter()
         nfr += 1; recent.append((t, f, is_play(f)))
@@ -317,6 +387,7 @@ def main():
             follow = False; hm.stop(); need_gone = True; t_stop = t; ok_tries = 0; ok_best = 0.0; ok_reported = False
             log(f"游戏画面消失，已停止跟随（跟了 {t - t_begin:.1f} 秒，{nfr} 帧）")
             log("停止前最后几帧颜色: " + " ".join(mbgr(x[1]) for x in list(recent)[-16::5]) + f"  日志在 {LOGDIR}")
+            rec_stop()
             continue
         mouse = None
         if not a.no_erase:   # 游戏在鼠标处画绿色准星；鼠标在目标上时会盖住目标 -> 识别前擦掉
@@ -326,10 +397,15 @@ def main():
         if trk.have:
             ax, ay = o["aim"]
             hm.set_target(X + ax * W / OW, Y + ay * H / OH)
+        if not a.no_record:
+            cx, cy = cursor()
+            rec.add(f, dict(el=t - t_begin, n=nfr, dets=o.get("dets", []), have=trk.have, x=trk.x, y=trk.y,
+                            miss=getattr(trk, "miss", 0), play=notplay == 0,
+                            mouse=((cx - X) * OW / W, (cy - Y) * OH / H)))
         n += 1
         if t - t_fps > 5:
             log(f"{n / (t - t_fps):.0f} 帧/秒  跟随中", flush=True); n = 0; t_fps = t
-    hm.alive = False; log("退出")
+    rec_stop(); hm.alive = False; log("退出")
 
 if __name__ == "__main__":
     main()

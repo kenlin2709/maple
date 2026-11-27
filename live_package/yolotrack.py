@@ -1,3 +1,4 @@
+import os
 """YOLO-on-stack tracker: frame history -> bg-aligned 3-frame stack -> detect shapes -> multi-object tracking.
 The target is identified once (countdown: lone white silhouette, class 'target'), then followed by identity:
 every visible shape gets its own constant-velocity track, so when a decoy crosses the target, the two tracks
@@ -148,8 +149,10 @@ class SimpleYoloTracker(YoloStackTracker):
     position; re-acquire the most confident detection anywhere after HOLD consecutive misses.
     (Tuned offline on stored detections: gate 120 px, conf >= 0.1, hold 10.)"""
     GATE = 120.0; MINC = 0.1; HOLD = 10; DIST_W = 0.5
+    SWITCH_MARGIN = float(os.environ.get("SWITCH_MARGIN", 0.3))   # 别处有个检测比正在跟的高这么多置信度……
+    SWITCH_N = int(os.environ.get("SWITCH_N", 6))                 # ……连着这么多帧，就换过去跟它（0 = 不换，旧行为）
     def __init__(self, *a, **k):
-        super().__init__(*a, **k); self.have = False; self.miss = 0
+        super().__init__(*a, **k); self.have = False; self.miss = 0; self.better = 0
     def step(self, f, t=None, mouse=None):
         t = time.time() if t is None else t
         if mouse is not None: f = self._erase_mouse(f, mouse)
@@ -165,6 +168,13 @@ class SimpleYoloTracker(YoloStackTracker):
                         if np.hypot(d[0] - self.x, d[1] - self.y) < gate]
                 if cand:
                     d = max(cand, key=lambda c: c[0])[1]; self.x, self.y = d[0], d[1]; self.miss = 0
+                    top = max(D, key=lambda e: e[2])
+                    if self.SWITCH_N and top[2] - d[2] >= self.SWITCH_MARGIN:   # 跟着的是弱的，别处一直有强得多的：换过去
+                        self.better += 1
+                        if self.better >= self.SWITCH_N:
+                            self.x, self.y = top[0], top[1]; self.better = 0
+                    else:
+                        self.better = 0
                 else:
                     self.miss += 1
                     if self.miss > self.HOLD:
