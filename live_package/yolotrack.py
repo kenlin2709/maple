@@ -151,8 +151,12 @@ class SimpleYoloTracker(YoloStackTracker):
     GATE = 120.0; MINC = 0.1; HOLD = 10; DIST_W = 0.5
     SWITCH_MARGIN = float(os.environ.get("SWITCH_MARGIN", 0.3))   # 别处有个检测比正在跟的高这么多置信度……
     SWITCH_N = int(os.environ.get("SWITCH_N", 6))                 # ……连着这么多帧，就换过去跟它（0 = 不换，旧行为）
+    GATE_MAX = float(os.environ.get("GATE_MAX", "inf"))          # 跟丢时搜索半径最多放大到多少像素
+    CONFIRM_N = int(os.environ.get("CONFIRM_N", 3))              # 远处的弱检测要连着出现几帧才跳过去（0 = 不等，旧行为）
+    CONFIRM_CONF = float(os.environ.get("CONFIRM_CONF", 0.5))    # 置信度到这么高的远处检测直接跳，不用等
+    CONFIRM_R = 40.0                                             # “同一个地方”的半径（像素）
     def __init__(self, *a, **k):
-        super().__init__(*a, **k); self.have = False; self.miss = 0; self.better = 0
+        super().__init__(*a, **k); self.have = False; self.miss = 0; self.better = 0; self.pend = None
     def step(self, f, t=None, mouse=None):
         t = time.time() if t is None else t
         if mouse is not None: f = self._erase_mouse(f, mouse)
@@ -163,11 +167,25 @@ class SimpleYoloTracker(YoloStackTracker):
             if not self.have:
                 d = max(D, key=lambda d: d[2]); self.x, self.y = d[0], d[1]; self.have = True
             else:
-                gate = self.GATE * (1 + self.miss / 5)
+                gate = min(self.GATE * (1 + self.miss / 5), self.GATE_MAX)
                 cand = [(d[2] - self.DIST_W * np.hypot(d[0] - self.x, d[1] - self.y) / self.GATE, d) for d in D
                         if np.hypot(d[0] - self.x, d[1] - self.y) < gate]
-                if cand:
-                    d = max(cand, key=lambda c: c[0])[1]; self.x, self.y = d[0], d[1]; self.miss = 0
+                d = None; pend = None
+                if cand: d = max(cand, key=lambda c: c[0])[1]
+                else:
+                    self.miss += 1
+                    if self.miss > self.HOLD: d = max(D, key=lambda d: d[2])
+                if d is not None and self.CONFIRM_N and d[2] < self.CONFIRM_CONF and np.hypot(d[0] - self.x, d[1] - self.y) > self.GATE:
+                    # 目标看不见时别处冒出来的检测：要在同一个地方连着出现 CONFIRM_N 帧才跳过去，一闪而过的诱饵不跟
+                    p = self.pend
+                    k = p[2] + 1 if p is not None and np.hypot(d[0] - p[0], d[1] - p[1]) < self.CONFIRM_R else 1
+                    pend = (d[0], d[1], k)
+                    if k < self.CONFIRM_N:
+                        if cand: self.miss += 1
+                        d = None
+                self.pend = pend
+                if d is not None:
+                    self.x, self.y = d[0], d[1]; self.miss = 0; self.pend = None
                     top = max(D, key=lambda e: e[2])
                     if self.SWITCH_N and top[2] - d[2] >= self.SWITCH_MARGIN:   # 跟着的是弱的，别处一直有强得多的：换过去
                         self.better += 1
@@ -175,10 +193,6 @@ class SimpleYoloTracker(YoloStackTracker):
                             self.x, self.y = top[0], top[1]; self.better = 0
                     else:
                         self.better = 0
-                else:
-                    self.miss += 1
-                    if self.miss > self.HOLD:
-                        d = max(D, key=lambda d: d[2]); self.x, self.y = d[0], d[1]; self.miss = 0
         elif self.have:
-            self.miss += 1
+            self.miss += 1; self.pend = None
         return dict(x=self.x, y=self.y, aim=(self.x, self.y), conf=0.0, dets=self.dets)
