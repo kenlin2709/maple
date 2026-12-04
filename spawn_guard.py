@@ -16,7 +16,7 @@
     python spawn_guard.py
     python spawn_guard.py area  # 自己框单人读秒要看的画面（F8 左上角、F8 右下角；F10 清除，改回看人物身边）
     python spawn_guard.py gap   # 记录守位平台上的缺口（和 python keep_x.py gap 一样，两边共用）：
-                                # 站到缺口一边的边上按 F8，再站到另一边的边上按 F8；F10 = 清除
+                                # 每个缺口：站到一边的边上按 F8，再站到另一边的边上按 F8；可记多个，F10 结束（一个没记就按 F10 = 清除）
 
 热键：
     F1 = 下一轮提前 SPAWN_NUDGE 秒，F2 = 下一轮推后（只管下一轮，整轮一起挪）
@@ -73,12 +73,14 @@ RANDOM_LEFT = 15            # 走回去的落点最多可以在守位点【左�
 RANDOM_RIGHT = 0          # 走回去的落点最多可以在守位点【右边】多少像素（两个都设 0 就每次回同一点）
 TOLERANCE = 100             # 走到离落点多少像素以内就停（实际取它和 TRIGGER 里小的那个）；
                            # 要比 RANDOM 小，随机落点才看得出效果
-GAP = None                 # 缺口两边的边 (左边 x, 右边 x)（游戏像素，和日志里 x= 一样）；None = 用 gap 命令记下的（和 keep_x 共用）；都没有 = 没缺口
+GAP = None                 # 缺口：一个填 (左边 x, 右边 x[, 小地图 y])，多个填 [(左, 右, y), ...]；带 y 的只在那层算（游戏像素，和日志里 x= 一样）；None = 用 gap 命令记下的（和 keep_x 共用）；都没有 = 没缺口
 GAP_LEAD = 5               # 在离边还有多少像素时起跳（边是你站着记的，一般填 0～10）
 GAP_CARRY = 0.3            # 起跳后方向键再按住多久（保证落到缺口对面）
-GAP_PRE_KEY = "a"          # 跳缺口时，跑到离缺口边 GAP_PRE_LEAD 像素以内按一下的键（边跑边按）；None = 不按
+GAP_PRE_KEY = "s"          # 跳缺口时，跑到离缺口边 GAP_PRE_LEAD 像素以内按一下的键（边跑边按）；None = 不按
 GAP_PRE_LEAD = 60          # 离缺口边多少游戏像素时按 GAP_PRE_KEY
 GAP_PRE_COOLDOWN = 5       # 按过 GAP_PRE_KEY 后多少秒内再跳缺口不再按（没跳过去重跳时不重复按）
+GAP_PRE_AFTER_JUMP = True  # True = 先起跳，紧接着在空中按 GAP_PRE_KEY（方向键不松，连贯）；False = 跑到离边 GAP_PRE_LEAD 时先按再跳
+GAP_PRE_JUMP_DELAY = 0.05  # GAP_PRE_AFTER_JUMP 时：按下跳跃后隔多少秒按 GAP_PRE_KEY（太早游戏可能吃不到，太晚不连贯）
 DRIFT_INTERVAL = 60        # 人物 x 连续多少秒没变（被怪打动过就从头算）就往 DRIFT_DIR 走一小段；None = 不走
 DRIFT_PX = 15              # 每次往右走多少游戏像素
 DRIFT_DIR = "left"         # 定时走的方向："left" / "right"
@@ -129,7 +131,7 @@ def _apply_settings():
     for name in ("SPAWN_KEY", "SPAWN_INTERVAL", "SPAWN_PER_ROUND", "SPAWN_CD", "SPAWN_HOLD", "SPAWN_NO_ATTACK", "SPAWN_NUDGE", "SPAWN_STEP",
                  "TRIGGER_LEFT", "TRIGGER_RIGHT", "RANDOM_LEFT", "RANDOM_RIGHT", "TOLERANCE",
                  "PERIODIC_KEY", "PERIODIC_INTERVAL",
-                 "PERIODIC_BEFORE", "PERIODIC_AFTER", "GAP_LEAD", "GAP_CARRY", "GAP_PRE_KEY", "GAP_PRE_LEAD", "GAP_PRE_COOLDOWN", "DRIFT_INTERVAL", "DRIFT_PX"):
+                 "PERIODIC_BEFORE", "PERIODIC_AFTER", "GAP_LEAD", "GAP_CARRY", "GAP_PRE_KEY", "GAP_PRE_LEAD", "GAP_PRE_COOLDOWN", "GAP_PRE_AFTER_JUMP", "GAP_PRE_JUMP_DELAY", "DRIFT_INTERVAL", "DRIFT_PX"):
         setattr(kx, name, globals()[name])
     if GAP:
         kx.GAP = GAP                         # 填了就用这里的，否则 keep_x 用配置里记的
@@ -622,10 +624,10 @@ def _walk(key, seconds):
         kx.press_hold_key()
 
 
-def _jump_gap(key, x):
-    """跳过缺口（keep_x.jump_gap），跳完把攻击键按回去。"""
+def _jump_gap(key, x, goal=None):
+    """跳过缺口（keep_x.jump_gap，去 goal 路上有多个就连着跳），跳完把攻击键按回去。"""
     was_holding = kx._holding
-    kx.jump_gap(key, x)
+    kx.jump_gap(key, x, goal)
     if was_holding and not kx._interrupted():
         kx.press_hold_key()
 
@@ -668,8 +670,8 @@ def _guard(cfg):
         key = "left" if dx > 0 else "right"
         if abs(dx) <= arrive:                  # 离落点够近、离守位点还偏：朝守位点走
             key = "left" if db > 0 else "right"
-        if kx.crosses_gap(x, _goal):           # 中间有缺口：跑到起跳点跳过去
-            _jump_gap(key, x)
+        if kx.crosses_gap(x, _goal):           # 中间有缺口：跑到起跳点跳过去（多个就连着跳）
+            _jump_gap(key, x, _goal)
             time.sleep(kx.SETTLE)
             continue
         sign = 1 if key == "right" else -1
@@ -890,9 +892,10 @@ def main():
     if LONG_STYLE_KEY:
         hooks.append(keyboard.on_press_key(LONG_STYLE_KEY, _toggle_long_style, suppress=True))
     _, cfg = kx._load()
-    gap = kx.gap_edges()
-    if gap:
-        print(f"缺口 {gap[0]}～{gap[1]}：走回守位点要经过它就在离边 {GAP_LEAD}px 处起跳")
+    gaps = kx.GAP or cfg.get("gaps") or cfg.get("gap")
+    if gaps:
+        gaps = [gaps] if isinstance(gaps[0], (int, float)) else gaps
+        print(f"缺口 {'、'.join(f'{g[0]}～{g[1]}' + (f'(y={g[2]})' if len(g) > 2 else '') for g in gaps)}：走回守位点要经过就在离边 {GAP_LEAD}px 处起跳（多个连着跳）")
     where = "小地图黄点" if kx._map_ready(cfg) else "名牌"
     print(f"大招守位：3 秒后开始（按{where}定位，守位点 = {kx.target_pos(cfg)}，"
           f"范围 -{TRIGGER_LEFT} ～ +{TRIGGER_RIGHT}），请切到游戏窗口……"

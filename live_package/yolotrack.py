@@ -196,3 +196,182 @@ class SimpleYoloTracker(YoloStackTracker):
         elif self.have:
             self.miss += 1; self.pend = None
         return dict(x=self.x, y=self.y, aim=(self.x, self.y), conf=0.0, dets=self.dets)
+
+
+class CoastTracker(SimpleYoloTracker):
+    """SimpleYoloTracker 的改进版（2026-12-04，用 3 个失败录像 + 人工标注的真目标位置调出来的）。
+    失败的原因：目标变淡后模型有时几帧看不见它，旧版会在一帧之内跳到 120 px 内任何一个检测上（往往是错的），
+    之后一路在错的检测之间跳，真目标重新被看清时又离得太远、不够"高 0.3"，回不去。
+    这一版：
+      1. 门限很紧，围绕"按目标最近的速度预测的位置"：真目标每帧只动 3~5 px，所以一帧最多认 G0 px 内的检测，
+         看不见的每一帧放宽 GROW px（最多 GMAX）；
+      2. 看不见时沿着原来的速度继续走（滑行），不去抓附近的错检测；
+      3. 滑行超过 HOLD_S 秒才重新找，而且只认连着出现了 TL_N 帧以上的检测（一闪而过的不认）；
+      4. 挑战者：别处有个连续出现 CH_N 帧以上的检测，最近的平均置信度比正在跟的高 CH_M 以上（跟的看不见算 0），就换过去。
+    回放 3 个录像（对标注）：在目标 40 px 内的帧 旧版 57% -> 这版 71%（附近的参数都在 70~73%）。"""
+    G0 = 35.0; GROW = 3.0; GMAX = 160.0; DW = 0.6; VWIN = 0.5; VMAX = 250.0; COAST = 0.97; HOLD_S = 0.5
+    TL_R = 30.0; TL_N = 4; TL_C = 0.2; CH_N = 6; CH_M = 0.15; A = 0.2
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        self.mh = collections.deque(); self.vx = self.vy = 0.0; self.tl = None; self.miss_t = 0.0; self.tls = []; self.cc = 0.0
+        f0 = a[0] if a else k["f0"]; self.H, self.W = f0.shape[:2]
+    def lock(self, x, y):
+        """手动锁定（Ctrl+F7）：从这里重新开始跟"""
+        self.x, self.y = float(x), float(y); self.have = True; self.miss = 0; self.miss_t = 0.0
+        self.vx = self.vy = 0.0; self.mh.clear(); self.cc = 0.0
+    def _tracklets(self, D, t):
+        """把每帧的检测按位置连成短轨迹（30 px 内算同一个），记出现了几帧、最近的平均置信度"""
+        new = []
+        for d in sorted(D, key=lambda d: -d[2]):
+            best = None
+            for tr in self.tls:
+                if tr["used"]: continue
+                dd = np.hypot(d[0] - tr["x"], d[1] - tr["y"])
+                if dd < self.TL_R and (best is None or dd < best[0]): best = (dd, tr)
+            if best:
+                tr = best[1]; tr.update(x=d[0], y=d[1], n=tr["n"] + 1, cs=tr["cs"] + d[2], last=t, used=True)
+                tr["ce"] = (1 - self.A) * tr["ce"] + self.A * d[2]
+            else:
+                new.append(dict(x=d[0], y=d[1], n=1, cs=d[2], ce=d[2], last=t, used=True))
+        for tr in self.tls:
+            if not tr["used"]: tr["ce"] *= (1 - self.A)
+        self.tls = [tr for tr in self.tls + new if t - tr["last"] < 0.15]
+        for tr in self.tls: tr["used"] = False
+    def step(self, f, t=None, mouse=None):
+        t = time.time() if t is None else t
+        if mouse is not None: f = self._erase_mouse(f, mouse)
+        g = gray(f); self.hist.append((t, g))
+        D = [d for d in self._detect(make_stack(g, self._pick(t, LAG1), self._pick(t, LAG2))) if d[2] >= self.MINC]
+        self.dets = [[float(v) for v in d] for d in D]; D = self.dets
+        dt = 0.0 if self.tl is None else t - self.tl; self.tl = t
+        self._tracklets(D, t)
+        out = lambda: dict(x=self.x, y=self.y, aim=(self.x, self.y), conf=self.cc, dets=self.dets)
+        if not self.have:
+            if D:
+                d = max(D, key=lambda d: d[2]); self.lock(d[0], d[1]); self.mh.append((t, d[0], d[1]))
+            return out()
+        px, py = self.x + self.vx * dt, self.y + self.vy * dt
+        gate = min(self.G0 + self.GROW * self.miss, self.GMAX)
+        cand = [(d[2] - self.DW * np.hypot(d[0] - px, d[1] - py) / self.G0, d) for d in D if np.hypot(d[0] - px, d[1] - py) < gate]
+        matched = False; c = 0.0
+        if cand:
+            d = max(cand, key=lambda c: c[0])[1]; self.x, self.y = d[0], d[1]; matched = True; c = d[2]
+        else:   # 看不见：沿速度滑行
+            self.miss_t += dt; self.x, self.y = px, py; self.vx *= self.COAST; self.vy *= self.COAST
+            if self.miss_t > self.HOLD_S:   # 滑行太久：重新找一个连着出现过几帧的检测（离预测位置近的优先）
+                el = [tr for tr in self.tls if tr["last"] == t and tr["n"] >= self.TL_N and tr["cs"] / tr["n"] >= self.TL_C]
+                if el:
+                    tr = max(el, key=lambda tr: tr["cs"] / tr["n"] - self.DW * np.hypot(tr["x"] - px, tr["y"] - py) / 200)
+                    self.x, self.y = tr["x"], tr["y"]; self.mh.clear(); self.vx = self.vy = 0.0; matched = True; c = tr["ce"]
+        if matched: self.miss = 0; self.miss_t = 0.0; self.mh.append((t, self.x, self.y))
+        else: self.miss += 1
+        self.x = float(np.clip(self.x, 0, self.W - 1)); self.y = float(np.clip(self.y, 0, self.H - 1))
+        while self.mh and t - self.mh[0][0] > self.VWIN: self.mh.popleft()
+        if matched and len(self.mh) >= 4:   # 速度 = 最近 VWIN 秒位置的最小二乘斜率
+            a = np.array(self.mh); tt = a[:, 0] - a[:, 0].mean()
+            if (tt * tt).sum() > 1e-9:
+                vx = (tt * (a[:, 1] - a[:, 1].mean())).sum() / (tt * tt).sum(); vy = (tt * (a[:, 2] - a[:, 2].mean())).sum() / (tt * tt).sum()
+                s = np.hypot(vx, vy); k = min(1.0, self.VMAX / s) if s > 0 else 1.0; self.vx, self.vy = vx * k, vy * k
+        self.cc = (1 - self.A) * self.cc + self.A * c
+        # 挑战者：别处一个持续出现、最近明显更强的检测 -> 换过去
+        el = [tr for tr in self.tls if tr["last"] == t and tr["n"] >= self.CH_N and np.hypot(tr["x"] - self.x, tr["y"] - self.y) > self.TL_R
+              and tr["ce"] - self.cc >= self.CH_M]
+        if el:
+            tr = max(el, key=lambda tr: tr["ce"]); self.lock(tr["x"], tr["y"]); self.cc = tr["ce"]; self.mh.append((t, self.x, self.y))
+        return out()
+
+
+def white_blob(f, MINV=200, MAXS=40, AMIN=3000):
+    """倒计时时的白色图形：找画面中间附近最大的一块纯白（三个颜色都 >= MINV、颜色差 <= MAXS），返回 (中心 x, 中心 y, 面积) 或 None。
+    在缩小一半的图上找（约 1 ms），坐标和面积换算回原图。"""
+    h = f[::2, ::2]; b, g, r = cv2.split(h)
+    mn = cv2.min(cv2.min(b, g), r); mx = cv2.max(cv2.max(b, g), r)
+    m = ((mn >= MINV) & (cv2.subtract(mx, mn) <= MAXS)).astype(np.uint8)
+    m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((4, 4), np.uint8))
+    n, _, st, cen = cv2.connectedComponentsWithStats(m, 8)
+    H, W = f.shape[:2]; best = None
+    for i in range(1, n):
+        if st[i, 4] * 4 < AMIN: continue
+        d = np.hypot(cen[i][0] * 2 - W / 2, cen[i][1] * 2 - H / 2)
+        if d < 200 and (best is None or d < best[0]): best = (d, i)
+    if best is None: return None
+    i = best[1]; return float(cen[i][0] * 2), float(cen[i][1] * 2), int(st[i, 4] * 4)
+
+
+class StayTracker(SimpleYoloTracker):
+    """"看不见就原地等、扩大搜索范围，看见了再过去"（2026-12-04，用户的思路；用 3 个失败录像 + 标注调参）。
+      - 看得见：跟 G0 px 内最好的检测（置信度高、离得近的优先）；
+      - 看不见：位置不动（鼠标就停在原地），搜索半径每秒扩大 GROW_S px（最多 GMAX）；
+        半径内出现置信度 >= MINC 的检测，并且在同一处（30 px 内）连着出现 CONF_N 帧，或者置信度 >= HIGHC，就移过去。
+    回放（模拟鼠标在真目标 40 px 内的帧）：旧版 52%，CoastTracker 62%，这版 77%（G0 35~50、MINC2 0.15~0.25 都在 74~78%）。
+    CONF_N 一定用 2：设成 1 会追一闪而过的错检测（53%），设成 3 第 2 个录像会掉到 9~38%。G0 不要大于 50。
+    换目标（2026-12-04 加，第 4 个失败录像 125312：一直跟着旁边一个弱的诱饵，真的在 150 px 外置信度 0.5~0.7）：
+      SW_R px 以内有个检测置信度 >= SW_MIN、并且比正在跟的（平滑后的置信度）高 SW_M 以上，在同一处连着 SW_N 帧，就换过去。
+      只看 SW_R 以内：远处 300~400 px 突然冒出来的强诱饵（155514 录像）不跟。
+    回放 4 个录像：旧版 73/38/45/60%，不加换目标 83/70/78/25%，加了 83/70/78/66%（平均 74%）。"""
+    G0 = 45.0; GROW_S = 150.0; GMAX = 300.0; CONF_N = 2; MINC2 = 0.2; HIGHC = 0.5; NEAR_W = 0.5
+    COUNTDOWN_S = 1.8; LOCK_C = 0.3   # 开始后 1.8 秒（倒计时，白色图形很清楚）：直接锁最强的检测
+    WA_MIN = 6000; WA_MAX = 14500; WB_R = 40.0   # 倒计时：白色图形面积（746x498 画面里大约 1.0~1.2 万像素）；每帧最多挪 WB_R px
+    SW_R = 200.0; SW_M = 0.1; SW_N = 3; SW_MIN = 0.4; CC_EMA = 0.3; CC_DECAY = 0.85   # 换目标（见上）
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k); self.lost_t = 0.0; self.pend = None; self.tl = None; self.t0 = None
+        self.cc = 0.0; self.ch = None; self.wb = None   # wb = 倒计时时白色图形上一帧的中心   # cc = 正在跟的目标的平滑置信度；ch = 换目标的候选 (x, y, 连着几帧)
+        f0 = a[0] if a else k["f0"]; self.H, self.W = f0.shape[:2]; self.radius = self.G0
+    def lock(self, x, y):
+        """手动锁定（Ctrl+F7）"""
+        self.x, self.y = float(x), float(y); self.have = True; self.miss = 0; self.lost_t = 0.0; self.pend = None; self.ch = None
+    def step(self, f, t=None, mouse=None):
+        t = time.time() if t is None else t
+        o = self._stay_step(f, t, mouse)
+        if t - self.t0 < self.COUNTDOWN_S or not self.have:
+            self.cc = max([self.cc] + [d[2] for d in self.dets]); return o
+        dist = lambda d: np.hypot(d[0] - self.x, d[1] - self.y)
+        on = [d for d in self.dets if dist(d) < 1.0] if self.miss == 0 else []   # 这一帧跟上了的那个检测
+        self.cc = (1 - self.CC_EMA) * self.cc + self.CC_EMA * on[0][2] if on else self.cc * self.CC_DECAY
+        far = [d for d in self.dets if self.G0 < dist(d) < self.SW_R and d[2] >= self.SW_MIN]
+        if not far: self.ch = None; return o
+        d = max(far, key=lambda d: d[2]); up = 1 if d[2] - self.cc >= self.SW_M else 0
+        same = self.ch is not None and np.hypot(d[0] - self.ch[0], d[1] - self.ch[1]) < 50
+        self.ch = (d[0], d[1], self.ch[2] + up if same else up)
+        if self.ch[2] >= self.SW_N:   # 旁边一直有个明显更强的：换过去跟它
+            self.lock(d[0], d[1]); self.cc = d[2]; self.ch = None; self.radius = self.G0
+            o.update(x=self.x, y=self.y, aim=(self.x, self.y), radius=self.radius)
+        return o
+    def _stay_step(self, f, t, mouse):
+        if mouse is not None: f = self._erase_mouse(f, mouse)
+        g = gray(f); self.hist.append((t, g))
+        D = [d for d in self._detect(make_stack(g, self._pick(t, LAG1), self._pick(t, LAG2))) if d[2] >= self.MINC]
+        self.dets = [[float(v) for v in d] for d in D]; D = self.dets
+        dt = 0.0 if self.tl is None else t - self.tl; self.tl = t
+        out = lambda: dict(x=self.x, y=self.y, aim=(self.x, self.y), conf=0.0, dets=self.dets, radius=self.radius)
+        if self.t0 is None: self.t0 = t
+        if t - self.t0 < self.COUNTDOWN_S:
+            # 倒计时：鼠标放在白色图形正中间（直接从画面找，第一帧就能用，比 YOLO 框的中心准）
+            w = white_blob(f)
+            if w is not None and self.WA_MIN <= w[2] <= self.WA_MAX and (self.wb is None or np.hypot(w[0] - self.wb[0], w[1] - self.wb[1]) < self.WB_R):
+                self.wb = (w[0], w[1]); self.lock(w[0], w[1]); return out()
+            # 找不到白色图形才用 YOLO；开头 LAG2 秒内没有足够的历史帧，叠出来的图全是乱检测，不用
+            strong = [d for d in D if d[2] >= self.LOCK_C] if t - self.t0 >= LAG2 else []
+            if strong and self.wb is None: d = max(strong, key=lambda d: d[2]); self.lock(d[0], d[1])
+            return out()
+        if not self.have:
+            if D: d = max(D, key=lambda d: d[2]); self.lock(d[0], d[1])
+            return out()
+        dist = lambda d: np.hypot(d[0] - self.x, d[1] - self.y)
+        near = [d for d in D if dist(d) < self.G0]
+        if near:   # 看得见：跟上
+            d = max(near, key=lambda d: d[2] - 0.5 * dist(d) / self.G0)
+            self.x, self.y = d[0], d[1]; self.lost_t = 0.0; self.pend = None; self.miss = 0; self.radius = self.G0
+            return out()
+        # 看不见：原地不动，扩大搜索范围
+        self.miss += 1; self.lost_t += dt
+        self.radius = min(self.G0 + self.GROW_S * self.lost_t, self.GMAX)
+        cand = [d for d in D if d[2] >= self.MINC2 and dist(d) < self.radius]
+        if not cand: self.pend = None; return out()
+        d = max(cand, key=lambda d: d[2] - self.NEAR_W * dist(d) / max(self.radius, 1) * 0.5)
+        if self.pend is not None and np.hypot(d[0] - self.pend[0], d[1] - self.pend[1]) < 30: self.pend = (d[0], d[1], self.pend[2] + 1)
+        else: self.pend = (d[0], d[1], 1)
+        if self.pend[2] >= self.CONF_N or d[2] >= self.HIGHC:   # 看见了（连着几帧，或者很确定）：过去
+            self.x, self.y = float(np.clip(d[0], 0, self.W - 1)), float(np.clip(d[1], 0, self.H - 1))
+            self.lost_t = 0.0; self.pend = None; self.miss = 0; self.radius = self.G0
+        return out()

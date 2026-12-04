@@ -7,6 +7,8 @@
   可选: --weights t5_best.pt   --no-erase（不擦除游戏在鼠标处画的绿色准星；默认会擦掉再识别）
         --no-confirm（不自动点结束后"成功通过测谎仪的测试"弹窗的"确认"按钮；默认停止后 15 秒内找到就点）
         --no-record（不录像；默认每局录到 live_debug/rec_*.avi，保留最近 30 个）
+        --tracker stay|coast|old（跟踪逻辑；默认 stay：看不见目标时鼠标原地不动、搜索范围逐渐扩大，看见了再移过去；
+                                  --old-tracker 同 --tracker old）
 
 自动：识别到游戏 -> 立刻开始跟随（此时还在倒计时，锁定白色旋转图形）；游戏画面消失 0.5 秒后自动停止，
       把鼠标还给你；游戏画面消失过一次后，下一局再自动开始（窗口挪了也能重新找到）。
@@ -300,14 +302,19 @@ def main():
     ap.add_argument("--no-erase", action="store_true")
     ap.add_argument("--no-confirm", action="store_true", help='不自动点测谎成功弹窗的"确认"')
     ap.add_argument("--no-record", action="store_true", help="不录像（默认每局录到 live_debug/rec_*.avi）")
+    ap.add_argument("--tracker", choices=("stay", "coast", "old"), default="stay",
+                    help="跟踪逻辑：stay（默认：看不见就原地等、扩大搜索范围）/ coast（沿速度滑行）/ old（旧的 SimpleYoloTracker）")
+    ap.add_argument("--old-tracker", action="store_true", help="同 --tracker old")
     a = ap.parse_args()
     if not os.path.isabs(a.weights) and not os.path.exists(a.weights):   # 模型默认在脚本旁边，从哪个目录运行都行
         a.weights = os.path.join(os.path.dirname(os.path.abspath(__file__)), a.weights)
     fixed = a.region or (select_region() if a.select else None)
-    from yolotrack import SimpleYoloTracker
+    from yolotrack import SimpleYoloTracker, CoastTracker, StayTracker
     SimpleYoloTracker.MASK_R = 20   # 游戏画的绿色准星半径约 16 px（746 尺度），留点余量
+    Tracker = dict(stay=StayTracker, coast=CoastTracker, old=SimpleYoloTracker)["old" if a.old_tracker else a.tracker]
     f0 = np.zeros((OH, OW, 3), np.uint8)
-    trk = SimpleYoloTracker(f0, a.weights); model = trk.m
+    trk = Tracker(f0, a.weights); model = trk.m
+    log(f"跟踪逻辑: {Tracker.__name__}")
     hm = HumanMouse(); finder = GameFinder(); okc = ConfirmClicker(); rec = Recorder()
     def rec_stop():
         p = rec.stop()
@@ -328,7 +335,7 @@ def main():
     recent = collections.deque(maxlen=20); t_stop = -1e9; t_ok = 0; ok_tries = 0; ok_best = 0.0; ok_reported = True; t_begin = 0.0; nfr = 0; snap_start = False; grab_fail = False
     def begin(msg):
         nonlocal trk, follow, notplay, n, t_fps, t_begin, nfr, snap_start
-        trk = SimpleYoloTracker(f0, a.weights, model=model); hm.start(); follow = True; notplay = 0
+        trk = Tracker(f0, a.weights, model=model); hm.start(); follow = True; notplay = 0
         n = 0; t_fps = t_begin = time.perf_counter(); nfr = 0; snap_start = True; recent.clear(); log(msg)
         if not a.no_record: rec.start()
     while True:
@@ -341,7 +348,8 @@ def main():
             X, Y, W, H = region; cx, cy = cursor(); mx, my = (cx - X) * OW / W, (cy - Y) * OH / H
             if 0 <= mx < OW and 0 <= my < OH:
                 if not follow: begin("手动锁定目标，跟随中")
-                trk.x, trk.y = mx, my; trk.have = True; trk.miss = 0
+                if hasattr(trk, "lock"): trk.lock(mx, my)
+                else: trk.x, trk.y = mx, my; trk.have = True; trk.miss = 0
                 if follow: log("已锁定鼠标下的目标", flush=True)
             else: log("Ctrl+F7：鼠标不在游戏画面里", flush=True)
         # 没在跟随时：每 0.3 秒找一次游戏画面，找到就自动开始（上一局结束后要先等画面消失）

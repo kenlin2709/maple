@@ -10,7 +10,7 @@
                              # 追怪/转身时会在整个游戏画面里找名牌定人物位置；认不到就用小地图推算
     python keep_x.py ladder  # 记录梯子：依次站到每个梯子底下按 F8（按爬的顺序），F10 结束（会清掉之前的 bottom / buffspot 记录）
     python keep_x.py portal  # 记录 portal：站到 portal 上按 F8；再自己传送上去、走到要爬的绳子正下方按 F8（F10 结束）
-    python keep_x.py gap     # 记录守位平台上的缺口：站到缺口一边的边上按 F8，再到另一边的边上按 F8；F10 = 清除
+    python keep_x.py gap     # 记录守位平台上的缺口（可多个）：每个缺口站到一边的边上按 F8，再到另一边的边上按 F8；F10 结束（一个没记就按 F10 = 清除）
                              # 走回守位点 / 追怪 / 定时右走要经过缺口时会在边上起跳跳过去（不会走进缺口）
     python keep_x.py buffspot # 设置吃 buff 的点位：站到吃 buff 的位置按 F8（不设就在第一个梯子旁边吃）
     python keep_x.py bottom  # 记录最下面一层回去的梯子：站到最下面一层的梯子底下按 F8（可多个），F10 结束
@@ -114,10 +114,10 @@ JUMP_KEY = "alt"         # 跳跃键
 DROP_COUNT = 2           # 往下跳几次（↓+跳跃键）
 DROP_WAIT = 0.8          # 每次下跳后等多久落地（秒）
 DROP_SIDE_KEY = "left"   # 下跳时同时按住的方向键（从按 ↓+跳 到落地）；None = 不按
-BUFF_WAIT = 10            # 没截花花图标时：走到第一个梯子后固定等多久（秒）
+BUFF_WAIT = 120            # 没截花花图标时：走到第一个梯子后固定等多久（秒）
 PICKUP_KEY = "d"         # 吃完 buff，从第一个梯子顶上走到第二个梯子这一段：先按住方向键再按住这个键捡东西；None = 不按
 PICKUP_AFTER = 0.02      # 按下方向键后隔多久再按下 D（秒）
-BUFF_WAIT_MAX = 10       # 有花花图标时：最多等多久；图标稳定恢复后就马上走
+BUFF_WAIT_MAX = 120       # 有花花图标时：最多等多久；图标稳定恢复后就马上走
 BUFF_CONFIRM = 0.8       # 花花要连续多少秒都是正常彩色（没有黄色秒数、没在闪）才算吃到了。
                          # 快结束时图标会闪烁，闪的那一下可能看不到黄色秒数，不能当成吃到
 LEVEL_MATCH_MAX = 12     # 认层：离哪个已知层（守位层、各梯子底下）最近就算哪层，但最多差这么多小地图像素
@@ -205,13 +205,15 @@ BRAKE_RIGHT = 30         # 同上，往右（往右的读数偏晚，要提前�
 BRAKE_LEARN = True       # 每次走完看实际停在哪，自动调 BRAKE_LEFT / BRAKE_RIGHT（只在这次运行里有效，日志里会打出来，好用的值可以抄回上面）
 MOVE_TIMEOUT = 10        # 守位走路 / 定时走时方向键最多按住多少秒（大招硬直里人不动，要够等硬直过去）
 _DIR_CN = {"left": "左", "right": "右"}
-GAP = None               # 守位平台上缺口两边的边 (左边 x, 右边 x)（游戏像素，和日志里 x= 一样）；None = 用 python keep_x.py gap 记下的；都没有 = 没缺口
+GAP = None               # 缺口：一个填 (左边 x, 右边 x[, 小地图 y])，多个填 [(左, 右, y), ...]；带 y 的只在那层算（游戏像素，和日志里 x= 一样）；None = 用 python keep_x.py gap 记下的；都没有 = 没缺口
 GAP_LEAD = 5             # 在离边还有多少像素时起跳（边是你站着记的，一般填 0～10）
 GAP_CARRY = 0.3          # 起跳后方向键再按住多久（保证落到缺口对面）
 GAP_PRE_KEY = "z"        # 跳缺口时，跑到离缺口边 GAP_PRE_LEAD 像素以内按一下的键（边跑边按）；None = 不按
 GAP_PRE_LEAD = 30        # 离缺口边多少游戏像素时按 GAP_PRE_KEY
 GAP_PRE_COOLDOWN = 5     # 按过 GAP_PRE_KEY 后多少秒内再跳缺口不再按（没跳过去重跳时不重复按）
-_gap_pre_last = 0.0      # 上次按 GAP_PRE_KEY 的时间
+GAP_PRE_AFTER_JUMP = True  # True = 先起跳，紧接着在空中按 GAP_PRE_KEY（方向键不松，连贯）；False = 跑到离边 GAP_PRE_LEAD 时先按再跳
+GAP_PRE_JUMP_DELAY = 0.05  # GAP_PRE_AFTER_JUMP 时：按下跳跃后隔多少秒按 GAP_PRE_KEY（太早游戏可能吃不到，太晚不连贯）
+_gap_pre_last = {}       # 每个缺口上次按 GAP_PRE_KEY 的时间
 # ----------------------------------------
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -489,13 +491,30 @@ def find_map_dot(cfg):
     return None if xy is None else xy[0]
 
 
+_pos_y = None      # find_pos 最近读到的小地图 y
+_pos_y_at = 0.0    # 什么时候读到的
+
+
+def current_y(max_age=1.0):
+    """现在的小地图 y（find_pos 刚读过就直接用，否则重新读）；没小地图 / 认不到返回 None。"""
+    if _pos_y is not None and time.time() - _pos_y_at <= max_age:
+        return _pos_y
+    _, cfg = _load()
+    if not _map_ready(cfg):
+        return None
+    xy = find_map_xy(cfg)
+    return None if xy is None else xy[1]
+
+
 def find_pos():
     """返回 (位置, 说明)。用小地图时位置 = 黄点 x × MAP_SCALE；否则就是名牌的屏幕 x。认不到时位置为 None。"""
     _, cfg = _load()
     if _map_ready(cfg):
-        dot = find_map_dot(cfg)
-        if dot is None:
+        global _pos_y, _pos_y_at
+        xy = find_map_xy(cfg)
+        if xy is None:
             return None, "小地图上没找到黄点"
+        dot, _pos_y, _pos_y_at = xy[0], xy[1], time.time()   # 顺便记下 y（缺口按层区分要用）
         return int(round(dot * MAP_SCALE)), f"黄点 {dot:.1f}"
     x, score = find_x()
     return x, f"相似度={score:.2f}"
@@ -904,88 +923,139 @@ def _confirm(first_x, target, verbose):
     return True
 
 
-# ---------- 守位平台上的缺口：要经过就在边上起跳跳过去 ----------
-def gap_edges():
-    """缺口两边的边 [左, 右]（游戏像素）；没缺口返回 None。参数 GAP 优先，否则用 python keep_x.py gap 记的。"""
-    if GAP:
-        return sorted(GAP)
-    g = _load()[1].get("gap")
-    return sorted(g) if g else None
+# ---------- 守位平台上的缺口（可以有多个）：要经过就在边上起跳跳过去 ----------
+def gap_list(y="now"):
+    """人物所在那层的缺口 [[左, 右], ...]（游戏像素，从左到右排好）；没缺口返回 []。
+    每个缺口可以带小地图 y：(左, 右, y)，只在那层（差 LEVEL_TOL 以内）才算；不带 y = 哪层都算。
+    y = "now"：用人物现在的 y；y = 数字：看那一层；y = None：不分层，全部返回。认不到现在的 y 也全部返回。
+    参数 GAP 优先（一个 (左, 右[, y]) 或多个 [(左, 右[, y]), ...]），否则用 python keep_x.py gap 记的。"""
+    g = GAP
+    if not g:
+        cfg = _load()[1]
+        g = cfg.get("gaps") or cfg.get("gap")
+    if not g:
+        return []
+    if isinstance(g[0], (int, float)):        # 只有一个缺口 (左, 右[, y])
+        g = [g]
+    if y == "now" and any(len(e) > 2 and e[2] is not None for e in g):
+        y = current_y()
+    elif y == "now":
+        y = None
+    out = []
+    for e in g:
+        gy = e[2] if len(e) > 2 else None
+        if y is None or gy is None or abs(gy - y) <= LEVEL_TOL:
+            out.append(sorted(e[:2]))
+    return sorted(out)
 
 
-def gap_takeoff(key, gap=None):
-    """往 key 方向跳过缺口时的起跳点：往右 = 左边的边再往回 GAP_LEAD，往左 = 右边的边再往回 GAP_LEAD。"""
-    gap = gap or gap_edges()
+def gap_takeoff(key, gap):
+    """往 key 方向跳过缺口 gap 时的起跳点：往右 = 左边的边再往回 GAP_LEAD，往左 = 右边的边再往回 GAP_LEAD。"""
     return gap[0] - GAP_LEAD if key == "right" else gap[1] + GAP_LEAD
 
 
-def crosses_gap(x, goal):
-    """从 x 走到 goal 要不要经过缺口。"""
-    g = gap_edges()
-    if not g:
-        return False
-    mid = (g[0] + g[1]) / 2
-    return (x - mid) * (goal - mid) < 0
+def gap_ahead(x, key, y="now"):
+    """往 key 方向走，前面最近的缺口（中点在前面的，只看 y 那层，见 gap_list）；没有返回 None。"""
+    sign = 1 if key == "right" else -1
+    ahead = [g for g in gap_list(y) if ((g[0] + g[1]) / 2 - x) * sign > 0]
+    return min(ahead, key=lambda g: ((g[0] + g[1]) / 2 - x) * sign) if ahead else None
+
+
+def next_gap(x, goal, y="now"):
+    """从 x 走到 goal 第一个要经过的缺口（只看 y 那层，见 gap_list）；不用经过返回 None。"""
+    g = gap_ahead(x, "right" if goal > x else "left", y)
+    if g and ((g[0] + g[1]) / 2 - goal) * ((g[0] + g[1]) / 2 - x) < 0:
+        return g
+    return None
+
+
+def crosses_gap(x, goal, y="now"):
+    """从 x 走到 goal 要不要经过缺口（只看 y 那层，见 gap_list）。"""
+    return next_gap(x, goal, y) is not None
 
 
 def gap_limit_hold(x, key, hold):
     """朝缺口那边走时，最多走到起跳点，别走进缺口掉下去。返回限制后的按键时长。"""
-    g = gap_edges()
-    if not g:
+    g = gap_ahead(x, key)
+    if not g:                                   # 前面没缺口：不限
         return hold
     sign = 1 if key == "right" else -1
-    if ((g[0] + g[1]) / 2 - x) * sign <= 0:      # 背着缺口走：不限
-        return hold
     room = (gap_takeoff(key, g) - x) * sign
     return min(hold, max(MIN_HOLD, room / PX_PER_SEC)) if room > 0 else min(hold, MIN_HOLD)
 
 
-def jump_gap(key, x):
-    """按住方向键跑到起跳点起跳（方向键不松），再按 GAP_CARRY 秒落到对面。会先松开攻击键（不按回去）。"""
-    g = gap_edges()
+def _jump_one(key, x, g):
+    """（方向键已按住）跑到缺口 g 的起跳点起跳，再按 GAP_CARRY 秒落到对面。返回最后读到的 x。"""
     sign = 1 if key == "right" else -1
     takeoff = gap_takeoff(key, g)
     print(f"[{time.strftime('%H:%M:%S')}] x={x} 跳过缺口 {g[0]}～{g[1]}（在 x={takeoff} 起跳，往 {key}）")
+    edge = g[0] if key == "right" else g[1]
+    gid = tuple(g)
+    pre_done = not GAP_PRE_KEY or time.time() - _gap_pre_last.get(gid, 0.0) < GAP_PRE_COOLDOWN
+    t0 = time.time()
+    while not _interrupted() and not _falling():
+        if not pre_done and not GAP_PRE_AFTER_JUMP and (edge - x) * sign <= GAP_PRE_LEAD:   # 离缺口边 GAP_PRE_LEAD 以内：边跑边按一下（方向键不松）
+            print(f"[{time.strftime('%H:%M:%S')}] x={x} 离缺口边 {(edge - x) * sign}px，按一下 {GAP_PRE_KEY.upper()}")
+            _hold(GAP_PRE_KEY, 0.05)
+            pre_done = True
+            _gap_pre_last[gid] = time.time()
+        if (takeoff - x) * sign <= 0 or time.time() - t0 >= 3:
+            break
+        time.sleep(0.01)
+        nx, _ = find_pos()
+        if nx is not None:
+            x = nx
+    if _interrupted() or _falling():
+        return x
+    if not pre_done and GAP_PRE_AFTER_JUMP:   # 先跳，跳起来马上按 GAP_PRE_KEY（方向键一直按着，不停顿）
+        _key_down(JUMP_KEY)
+        time.sleep(GAP_PRE_JUMP_DELAY)
+        print(f"[{time.strftime('%H:%M:%S')}] x={x} 起跳后按 {GAP_PRE_KEY.upper()}")
+        _key_down(GAP_PRE_KEY)
+        time.sleep(0.05)
+        _key_up(GAP_PRE_KEY)
+        _key_up(JUMP_KEY)
+        _gap_pre_last[gid] = time.time()
+    else:
+        _hold(JUMP_KEY, 0.08)
+    end = time.time() + GAP_CARRY
+    while time.time() < end and not _interrupted():
+        time.sleep(0.005)
+    nx, _ = find_pos()
+    return nx if nx is not None else x
+
+
+def jump_gap(key, x, goal=None):
+    """按住方向键跳过前面的缺口（方向键不松）。给了 goal：去 goal 路上的缺口一个接一个连着跳，中间不松方向键。
+    会先松开攻击键（不按回去）。"""
+    g = next_gap(x, goal) if goal is not None else gap_ahead(x, key)
+    if not g:
+        return
+    if goal is not None:
+        key = "right" if goal > x else "left"
     if _holding:
         release_hold_key()
         time.sleep(RELEASE_DELAY)
-    global _gap_pre_last
-    edge = g[0] if key == "right" else g[1]
-    pre_done = not GAP_PRE_KEY or time.time() - _gap_pre_last < GAP_PRE_COOLDOWN
     _key_down(key)
     try:
-        t0 = time.time()
-        while not _interrupted() and not _falling():
-            if not pre_done and (edge - x) * sign <= GAP_PRE_LEAD:   # 离缺口边 GAP_PRE_LEAD 以内：边跑边按一下（方向键不松）
-                print(f"[{time.strftime('%H:%M:%S')}] x={x} 离缺口边 {(edge - x) * sign}px，按一下 {GAP_PRE_KEY.upper()}")
-                _hold(GAP_PRE_KEY, 0.05)
-                pre_done = True
-                _gap_pre_last = time.time()
-            if (takeoff - x) * sign <= 0 or time.time() - t0 >= 3:
-                break
-            time.sleep(0.01)
-            nx, _ = find_pos()
-            if nx is not None:
-                x = nx
-        if not _interrupted():
-            _hold(JUMP_KEY, 0.08)
-            end = time.time() + GAP_CARRY
-            while time.time() < end and not _interrupted():
-                time.sleep(0.005)
+        while g and not _interrupted() and not _falling():
+            x = _jump_one(key, x, g)
+            g = next_gap(x, goal) if goal is not None else None
     finally:
         _key_up(key)
 
 
 def gap_need(x, key):
-    """跳过缺口大概要多少秒（跑到起跳点 + 跳过去）。"""
-    return abs(x - gap_takeoff(key)) / PX_PER_SEC + GAP_CARRY + 0.1
+    """跳过前面的缺口大概要多少秒（跑到起跳点 + 跳过去）；前面没缺口返回 0。"""
+    g = gap_ahead(x, key)
+    return abs(x - gap_takeoff(key, g)) / PX_PER_SEC + GAP_CARRY + 0.1 if g else 0.0
 
 
 def gap_stop(x, key, stop_x):
-    """朝缺口那边走时，停的位置最多到起跳点（别走进缺口掉下去）。"""
-    g = gap_edges()
-    sign = 1 if key == "right" else -1
-    if g and ((g[0] + g[1]) / 2 - x) * sign > 0:
+    """朝缺口那边走时，停的位置最多到前面最近缺口的起跳点（别走进缺口掉下去）。"""
+    g = gap_ahead(x, key)
+    if g:
+        sign = 1 if key == "right" else -1
         t = gap_takeoff(key, g)
         if (stop_x - t) * sign > 0:
             return t
@@ -1143,8 +1213,8 @@ def _align(verbose):
         key = "left" if dx > 0 else "right"
         if abs(dx) <= limit:                   # 离落点够近、离守位点还偏：朝守位点走
             key = "left" if db > 0 else "right"
-        if crosses_gap(x, target):             # 中间有缺口：跑到边上跳过去
-            jump_gap(key, x)
+        if crosses_gap(x, target):             # 中间有缺口：跑到边上跳过去（多个就连着跳）
+            jump_gap(key, x, target)
             time.sleep(SETTLE)
             continue
         sign = 1 if key == "right" else -1
@@ -2150,7 +2220,7 @@ def climb_to_guard(cfg, after_first=None, target_y=None):
             if abs(top_y - goal_y) <= LEVEL_TOL and target_y is not None:
                 next_x = None                         # 只爬到某一层（比如吃 buff 那层），到了就停
             elif abs(top_y - cfg["map_target_y"]) <= LEVEL_TOL:
-                next_x = None if crosses_gap(lx * MAP_SCALE, target_pos(cfg)) else target_pos(cfg)
+                next_x = None if crosses_gap(lx * MAP_SCALE, target_pos(cfg), cfg["map_target_y"]) else target_pos(cfg)
             else:
                 nxt = [bx for bx, by in ladders if abs(by - top_y) <= LEVEL_TOL]
                 next_x = nxt[0] * MAP_SCALE if nxt else None
@@ -2449,16 +2519,17 @@ def grab_bottom():
 
 
 def grab_gap():
-    """python keep_x.py gap：站到缺口一边的边上按 F8，再到另一边的边上按 F8（存进配置），F10 清除。"""
+    """python keep_x.py gap：每个缺口站到一边的边上按 F8，再到另一边的边上按 F8；可以记多个，F10 结束（一个都没记 = 清除）。"""
     _, cfg = _load()
     cfg.pop("gap_x", None)                   # 老的只记一个点的记录不要了
-    print(f"站到缺口【一边的边上】按 F8（现在记的是 {cfg.get('gap')}）；按 F10 = 清除缺口")
-    edges = []
+    print(f"现在记的缺口：{cfg.get('gaps') or cfg.get('gap') or '没有'}（会全部重记；用小地图时会连这层的 y 一起记）")
+    print("站到第 1 个缺口【一边的边上】按 F8；全部记完按 F10（一个都不记直接按 F10 = 清除缺口）")
+    gaps, edges, ys = [], [], []
     while True:
         key = keyboard.read_key()
         if key == "f10":
-            cfg.pop("gap", None)
-            print("已清除缺口")
+            if edges:
+                print(f"  第 {len(gaps) + 1} 个缺口只记了一边，不要了")
             break
         if key != "f8":
             continue
@@ -2468,18 +2539,30 @@ def grab_gap():
             time.sleep(0.3)
             continue
         edges.append(int(x))
+        if _map_ready(cfg) and _pos_y is not None:
+            ys.append(_pos_y)
         if len(edges) == 1:
-            print(f"  一边的边 x={int(x)}。现在跳到【另一边的边上】按 F8")
+            print(f"  第 {len(gaps) + 1} 个缺口一边的边 x={int(x)}。现在跳到【另一边的边上】按 F8")
             time.sleep(0.3)
             continue
         if abs(edges[0] - edges[1]) < 5:
             print(f"  两边只差 {abs(edges[0] - edges[1])}px，像是同一边，重新记：先站一边的边上按 F8")
-            edges = []
+            edges, ys = [], []
             time.sleep(0.3)
             continue
-        cfg["gap"] = sorted(edges)
-        print(f"已记下缺口：左边的边 x={cfg['gap'][0]}，右边的边 x={cfg['gap'][1]}（守位点 {target_pos(cfg)}）")
-        break
+        gy = round(min(ys), 1) if ys else None   # 两边 y 取高的那边（小地图 y 小 = 高；跳起来按的不会更低）
+        gaps.append(sorted(edges) + ([gy] if gy is not None else []))
+        edges, ys = [], []
+        where = f"，小地图 y={gy}" if gy is not None else ""
+        print(f"  第 {len(gaps)} 个缺口：{gaps[-1][0]}～{gaps[-1][1]}{where}。下一个缺口站到一边的边上按 F8，记完按 F10")
+        time.sleep(0.3)
+    cfg.pop("gap", None)
+    if gaps:
+        cfg["gaps"] = sorted(gaps)
+        print(f"已记下 {len(gaps)} 个缺口 [左, 右, 小地图 y]：{cfg['gaps']}（守位点 {target_pos(cfg)}）")
+    else:
+        cfg.pop("gaps", None)
+        print("已清除缺口")
     with open(CONFIG_PATH, "w", encoding="utf-8") as f:
         json.dump(cfg, f)
 
