@@ -308,23 +308,57 @@ class StayTracker(SimpleYoloTracker):
     换目标（2026-12-04 加，第 4 个失败录像 125312：一直跟着旁边一个弱的诱饵，真的在 150 px 外置信度 0.5~0.7）：
       SW_R px 以内有个检测置信度 >= SW_MIN、并且比正在跟的（平滑后的置信度）高 SW_M 以上，在同一处连着 SW_N 帧，就换过去。
       只看 SW_R 以内：远处 300~400 px 突然冒出来的强诱饵（155514 录像）不跟。
-    回放 4 个录像：旧版 73/38/45/60%，不加换目标 83/70/78/25%，加了 83/70/78/66%（平均 74%）。"""
-    G0 = 45.0; GROW_S = 150.0; GMAX = 300.0; CONF_N = 2; MINC2 = 0.2; HIGHC = 0.5; NEAR_W = 0.5
+    回放 4 个录像：旧版 73/38/45/60%，不加换目标 83/70/78/25%，加了 83/70/78/66%（平均 74%）。
+    找回后继续找（2026-12-07 加，用户的思路）：丢了以后找到一个（可能是错的）就过去跟，但搜索不停——
+      之后 PROBE_S 秒里仍然看着当时的搜索圈（以原地等的位置为中心，半径至少 P_RMIN），
+      圈里另有一个置信度 >= P_MIN、比正在跟的明显强（平滑置信度 + P_M）、同一处连着 P_N 帧的，就移过去。
+      P_M 要 0.1：设成 0（不比现在的弱就换）125312 录像从 70% 掉到 38%。
+    跟快的目标（2026-12-07 加，040817 录像：目标每帧动 10~35 px，45 px 的门一丢一帧就跟不上，然后一路追诱饵，21%）：
+      记下目标最近的速度（像素/秒），"跟上"的门 = G0 + KV × 速度 × 离上次看见的时间（目标这段时间可能走了多远）。
+      回放：040817 21% -> 81%（旧版 87%），125312 69%。
+    丢了以后搜索圈每秒扩大 GROW_S = 250 px（原来 150），最大 GMAX = 450 px（2026-12-07）：055822/040817/125312 = 82/82/66%；
+      不要再大：400 px/s 以上 055822 会掉到 51%（圈太大太快，抓到远处的诱饵）。
+    换目标只在正在跟的目标这一帧看得见时才做（2026-12-07，055822 录像：目标短暂消失时换去了诱饵，54% -> 82%）。"""
+    G0 = 45.0; GROW_S = 250.0; GMAX = 450.0; CONF_N = 2; MINC2 = 0.2; HIGHC = 0.5; NEAR_W = 0.5
     COUNTDOWN_S = 1.8; LOCK_C = 0.3   # 开始后 1.8 秒（倒计时，白色图形很清楚）：直接锁最强的检测
     WA_MIN = 6000; WA_MAX = 14500; WB_R = 40.0   # 倒计时：白色图形面积（746x498 画面里大约 1.0~1.2 万像素）；每帧最多挪 WB_R px
     SW_R = 200.0; SW_M = 0.1; SW_N = 3; SW_MIN = 0.4; CC_EMA = 0.3; CC_DECAY = 0.85   # 换目标（见上）
+    PROBE_S = 2.0; P_N = 3; P_MIN = 0.3; P_M = 0.1; P_RMIN = 150.0                    # 找回后继续找（见上）
+    KV = 1.5; VEMA = 0.4; VMAX = 500.0                                                  # 跟快的目标（见上）
     def __init__(self, *a, **k):
         super().__init__(*a, **k); self.lost_t = 0.0; self.pend = None; self.tl = None; self.t0 = None
-        self.cc = 0.0; self.ch = None; self.wb = None   # wb = 倒计时时白色图形上一帧的中心   # cc = 正在跟的目标的平滑置信度；ch = 换目标的候选 (x, y, 连着几帧)
+        self.cc = 0.0; self.ch = None; self.wb = None; self.probe = None; self.pc = None; self.vx = self.vy = 0.0; self.seen_t = None   # vx, vy = 目标速度；seen_t = 上次看见的时间；probe = (结束时间, 圈中心 x, y, 半径)；pc = 圈里的候选 (x, y, 连着几帧)   # wb = 倒计时时白色图形上一帧的中心   # cc = 正在跟的目标的平滑置信度；ch = 换目标的候选 (x, y, 连着几帧)
         f0 = a[0] if a else k["f0"]; self.H, self.W = f0.shape[:2]; self.radius = self.G0
     def lock(self, x, y):
         """手动锁定（Ctrl+F7）"""
-        self.x, self.y = float(x), float(y); self.have = True; self.miss = 0; self.lost_t = 0.0; self.pend = None; self.ch = None
+        self.x, self.y = float(x), float(y); self.have = True; self.miss = 0; self.lost_t = 0.0; self.pend = None; self.ch = None; self.pc = None
     def step(self, f, t=None, mouse=None):
         t = time.time() if t is None else t
+        lost = self.have and self.t0 is not None and t - self.t0 >= self.COUNTDOWN_S and self.miss > 0
+        x0, y0, r0 = self.x, self.y, self.radius
         o = self._stay_step(f, t, mouse)
+        if lost and self.miss == 0:   # 刚找回一个：搜索不停，接下来 PROBE_S 秒继续看原来的搜索圈
+            self.probe = (t + self.PROBE_S, x0, y0, max(r0, self.P_RMIN)); self.pc = None
         if t - self.t0 < self.COUNTDOWN_S or not self.have:
             self.cc = max([self.cc] + [d[2] for d in self.dets]); return o
+        o = self._switch(o)
+        if self.probe is not None: o = self._probe(o, t)
+        return o
+    def _probe(self, o, t):
+        end, cx, cy, r = self.probe
+        if t > end: self.probe = None; self.pc = None; return o
+        o["radius"] = r; o["probe"] = (cx, cy, r)
+        far = [d for d in self.dets if np.hypot(d[0] - self.x, d[1] - self.y) > self.G0 and np.hypot(d[0] - cx, d[1] - cy) < r
+               and d[2] >= self.P_MIN and d[2] >= self.cc + self.P_M]
+        if not far: self.pc = None; return o
+        d = max(far, key=lambda d: d[2])
+        self.pc = (d[0], d[1], self.pc[2] + 1) if self.pc is not None and np.hypot(d[0] - self.pc[0], d[1] - self.pc[1]) < 40 else (d[0], d[1], 1)
+        if self.pc[2] >= self.P_N:   # 圈里另有一个确认过、不比现在跟的弱：过去
+            self.lock(d[0], d[1]); self.cc = d[2]; self.probe = None
+            o.update(x=self.x, y=self.y, aim=(self.x, self.y), radius=self.G0); o.pop("probe", None)
+        return o
+    def _switch(self, o):
+        if self.miss > 0: return o   # 正在跟的这一帧没看见（短暂消失）时不换：这时候冒出来的"更强的"多半是诱饵（055822 录像 54% -> 82%）
         dist = lambda d: np.hypot(d[0] - self.x, d[1] - self.y)
         on = [d for d in self.dets if dist(d) < 1.0] if self.miss == 0 else []   # 这一帧跟上了的那个检测
         self.cc = (1 - self.CC_EMA) * self.cc + self.CC_EMA * on[0][2] if on else self.cc * self.CC_DECAY
@@ -357,15 +391,19 @@ class StayTracker(SimpleYoloTracker):
         if not self.have:
             if D: d = max(D, key=lambda d: d[2]); self.lock(d[0], d[1])
             return out()
+        # 门：目标从上次看见到现在可能走了多远（快的目标门大，慢的还是 G0）
+        G = self.G0 + self.KV * np.hypot(self.vx, self.vy) * (0.0 if self.seen_t is None else t - self.seen_t)
+        x0, y0 = self.x, self.y
         dist = lambda d: np.hypot(d[0] - self.x, d[1] - self.y)
-        near = [d for d in D if dist(d) < self.G0]
+        near = [d for d in D if dist(d) < G]
         if near:   # 看得见：跟上
-            d = max(near, key=lambda d: d[2] - 0.5 * dist(d) / self.G0)
-            self.x, self.y = d[0], d[1]; self.lost_t = 0.0; self.pend = None; self.miss = 0; self.radius = self.G0
+            d = max(near, key=lambda d: d[2] - 0.5 * dist(d) / G)
+            self.x, self.y = d[0], d[1]; self.lost_t = 0.0; self.pend = None; self.miss = 0; self.radius = G
+            self._seen(t, x0, y0)
             return out()
         # 看不见：原地不动，扩大搜索范围
         self.miss += 1; self.lost_t += dt
-        self.radius = min(self.G0 + self.GROW_S * self.lost_t, self.GMAX)
+        self.radius = min(G + self.GROW_S * self.lost_t, self.GMAX)
         cand = [d for d in D if d[2] >= self.MINC2 and dist(d) < self.radius]
         if not cand: self.pend = None; return out()
         d = max(cand, key=lambda d: d[2] - self.NEAR_W * dist(d) / max(self.radius, 1) * 0.5)
@@ -373,5 +411,17 @@ class StayTracker(SimpleYoloTracker):
         else: self.pend = (d[0], d[1], 1)
         if self.pend[2] >= self.CONF_N or d[2] >= self.HIGHC:   # 看见了（连着几帧，或者很确定）：过去
             self.x, self.y = float(np.clip(d[0], 0, self.W - 1)), float(np.clip(d[1], 0, self.H - 1))
-            self.lost_t = 0.0; self.pend = None; self.miss = 0; self.radius = self.G0
+            self.lost_t = 0.0; self.pend = None; self.miss = 0; self.radius = G
+            self._seen(t, x0, y0)
         return out()
+    def _seen(self, t, x0, y0):
+        """看见了目标：更新速度（一下跳太远的不算，速度清零）"""
+        if self.seen_t is not None and t > self.seen_t:
+            if np.hypot(self.x - x0, self.y - y0) < 150:
+                dt = t - self.seen_t
+                self.vx = (1 - self.VEMA) * self.vx + self.VEMA * (self.x - x0) / dt
+                self.vy = (1 - self.VEMA) * self.vy + self.VEMA * (self.y - y0) / dt
+                v = np.hypot(self.vx, self.vy)
+                if v > self.VMAX: self.vx *= self.VMAX / v; self.vy *= self.VMAX / v
+            else: self.vx = self.vy = 0.0
+        self.seen_t = t

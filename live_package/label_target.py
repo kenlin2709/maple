@@ -43,11 +43,15 @@ def label_video(path):
         with open(out, encoding="utf-8") as fh: pts = {int(k): v for k, v in json.load(fh)["points"].items()}
         print(f"接着上次的标注：已有 {len(pts)} 帧")
     def save():
+        if not changed[0]: return                     # 没改过就不写，免得空窗口把已有的标注盖掉
+        if os.path.exists(out):                       # 写之前留一份上次的
+            try: os.replace(out, out + ".bak")
+            except OSError: pass
         with open(out, "w", encoding="utf-8") as fh:
             json.dump({"video": os.path.basename(path), "size": [W, H], "frames": N,
                        "points": {str(k): [round(v[0], 1), round(v[1], 1)] for k, v in sorted(pts.items())}}, fh, ensure_ascii=False, indent=0)
         print(f"已保存 {out}（{len(pts)}/{N} 帧有标注）")
-    C = {}; D = {}
+    changed = [False]; C = {}; D = {}
     def cl(i):
         if i not in C: C[i] = clean(F[i])
         return C[i]
@@ -70,8 +74,8 @@ def label_video(path):
     i = 0; play = False; fps = 6.0; mode_motion = False; show_overlay = False; t_next = time.perf_counter(); dirty = False; t_save = time.perf_counter()
     while True:
         # 记录 / 删除当前帧
-        if ms["l"] and 0 <= ms["x"] < W and 0 <= ms["y"] < H: pts[i] = [ms["x"], ms["y"]]; dirty = True
-        if ms["r"] and i in pts: del pts[i]; dirty = True
+        if ms["l"] and 0 <= ms["x"] < W and 0 <= ms["y"] < H: pts[i] = [ms["x"], ms["y"]]; dirty = True; changed[0] = True
+        if ms["r"] and i in pts: del pts[i]; dirty = True; changed[0] = True
         base = motion(i) if mode_motion else (F[i] if show_overlay else cl(i))
         img = cv2.resize(base, None, fx=SCALE, fy=SCALE, interpolation=cv2.INTER_LINEAR)
         for k in range(i - 12, i + 13):        # 前后几帧的轨迹
