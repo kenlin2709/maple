@@ -281,7 +281,7 @@ class CoastTracker(SimpleYoloTracker):
         return out()
 
 
-def white_blob(f, MINV=200, MAXS=40, AMIN=3000):
+def white_blob(f, MINV=200, MAXS=40, AMIN=3000, mask=False):
     """倒计时时的白色图形：找画面中间附近最大的一块纯白（三个颜色都 >= MINV、颜色差 <= MAXS），返回 (中心 x, 中心 y, 面积) 或 None。
     在缩小一半的图上找（约 1 ms），坐标和面积换算回原图。"""
     h = f[::2, ::2]; b, g, r = cv2.split(h)
@@ -289,13 +289,14 @@ def white_blob(f, MINV=200, MAXS=40, AMIN=3000):
     m = ((mn >= MINV) & (cv2.subtract(mx, mn) <= MAXS)).astype(np.uint8)
     m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((4, 4), np.uint8))
     n, _, st, cen = cv2.connectedComponentsWithStats(m, 8)
-    H, W = f.shape[:2]; best = None
+    H, W = f.shape[:2]; best = None   # (_ = 标签图，mask=True 时返回这一块的半分辨率掩码)
     for i in range(1, n):
         if st[i, 4] * 4 < AMIN: continue
         d = np.hypot(cen[i][0] * 2 - W / 2, cen[i][1] * 2 - H / 2)
         if d < 200 and (best is None or d < best[0]): best = (d, i)
     if best is None: return None
-    i = best[1]; return float(cen[i][0] * 2), float(cen[i][1] * 2), int(st[i, 4] * 4)
+    i = best[1]; r = (float(cen[i][0] * 2), float(cen[i][1] * 2), int(st[i, 4] * 4))
+    return r + ((_ == i).astype(np.uint8),) if mask else r
 
 
 class StayTracker(SimpleYoloTracker):
@@ -325,9 +326,12 @@ class StayTracker(SimpleYoloTracker):
     SW_R = 200.0; SW_M = 0.1; SW_N = 3; SW_MIN = 0.4; CC_EMA = 0.3; CC_DECAY = 0.85   # 换目标（见上）
     PROBE_S = 2.0; P_N = 3; P_MIN = 0.3; P_M = 0.1; P_RMIN = 150.0                    # 找回后继续找（见上）
     KV = 1.5; VEMA = 0.4; VMAX = 500.0                                                  # 跟快的目标（见上）
+    SH_RATE = -115.0; SH_LOST = 0.1; SH_SW = 0.1; SH_PROBE = 0.1   # 轮廓否决（见 _shape）：候选的吻合度要比当前位置高这么多才过去；None = 不检查
     def __init__(self, *a, **k):
         super().__init__(*a, **k); self.lost_t = 0.0; self.pend = None; self.tl = None; self.t0 = None
-        self.cc = 0.0; self.ch = None; self.wb = None; self.probe = None; self.pc = None; self.vx = self.vy = 0.0; self.seen_t = None   # vx, vy = 目标速度；seen_t = 上次看见的时间；probe = (结束时间, 圈中心 x, y, 半径)；pc = 圈里的候选 (x, y, 连着几帧)   # wb = 倒计时时白色图形上一帧的中心   # cc = 正在跟的目标的平滑置信度；ch = 换目标的候选 (x, y, 连着几帧)
+        self.cc = 0.0; self.ch = None; self.wb = None; self.probe = None; self.pc = None; self.vx = self.vy = 0.0; self.seen_t = None
+        self.tpl = None; self.nwb = 0; self.angs = []; self.sh = None; self._st = None; self._sg = None   # 轮廓模板 / 倒计时量到的角度 / (转速, 截距)
+        # vx, vy = 目标速度；seen_t = 上次看见的时间；probe = (结束时间, 圈中心 x, y, 半径)；pc = 圈里的候选 (x, y, 连着几帧)   # wb = 倒计时时白色图形上一帧的中心   # cc = 正在跟的目标的平滑置信度；ch = 换目标的候选 (x, y, 连着几帧)
         f0 = a[0] if a else k["f0"]; self.H, self.W = f0.shape[:2]; self.radius = self.G0
     def lock(self, x, y):
         """手动锁定（Ctrl+F7）"""
@@ -353,7 +357,7 @@ class StayTracker(SimpleYoloTracker):
         if not far: self.pc = None; return o
         d = max(far, key=lambda d: d[2])
         self.pc = (d[0], d[1], self.pc[2] + 1) if self.pc is not None and np.hypot(d[0] - self.pc[0], d[1] - self.pc[1]) < 40 else (d[0], d[1], 1)
-        if self.pc[2] >= self.P_N:   # 圈里另有一个确认过、不比现在跟的弱：过去
+        if self.pc[2] >= self.P_N and self._like(d, t, self.SH_PROBE):   # 圈里另有一个确认过、明显更强、轮廓也更像的：过去
             self.lock(d[0], d[1]); self.cc = d[2]; self.probe = None
             o.update(x=self.x, y=self.y, aim=(self.x, self.y), radius=self.G0); o.pop("probe", None)
         return o
@@ -367,27 +371,29 @@ class StayTracker(SimpleYoloTracker):
         d = max(far, key=lambda d: d[2]); up = 1 if d[2] - self.cc >= self.SW_M else 0
         same = self.ch is not None and np.hypot(d[0] - self.ch[0], d[1] - self.ch[1]) < 50
         self.ch = (d[0], d[1], self.ch[2] + up if same else up)
-        if self.ch[2] >= self.SW_N:   # 旁边一直有个明显更强的：换过去跟它
+        if self.ch[2] >= self.SW_N and self._like(d, self.tl, self.SH_SW):   # 旁边一直有个明显更强的，轮廓也更像：换过去跟它
             self.lock(d[0], d[1]); self.cc = d[2]; self.ch = None; self.radius = self.G0
             o.update(x=self.x, y=self.y, aim=(self.x, self.y), radius=self.radius)
         return o
     def _stay_step(self, f, t, mouse):
         if mouse is not None: f = self._erase_mouse(f, mouse)
         g = gray(f); self.hist.append((t, g))
-        D = [d for d in self._detect(make_stack(g, self._pick(t, LAG1), self._pick(t, LAG2))) if d[2] >= self.MINC]
+        self._st = make_stack(g, self._pick(t, LAG1), self._pick(t, LAG2)); self._sg = None   # 留着叠帧：轮廓吻合度要用里面对齐好的前一帧
+        D = [d for d in self._detect(self._st) if d[2] >= self.MINC]
         self.dets = [[float(v) for v in d] for d in D]; D = self.dets
         dt = 0.0 if self.tl is None else t - self.tl; self.tl = t
         out = lambda: dict(x=self.x, y=self.y, aim=(self.x, self.y), conf=0.0, dets=self.dets, radius=self.radius)
         if self.t0 is None: self.t0 = t
         if t - self.t0 < self.COUNTDOWN_S:
             # 倒计时：鼠标放在白色图形正中间（直接从画面找，第一帧就能用，比 YOLO 框的中心准）
-            w = white_blob(f)
+            w = white_blob(f, mask=True)
             if w is not None and self.WA_MIN <= w[2] <= self.WA_MAX and (self.wb is None or np.hypot(w[0] - self.wb[0], w[1] - self.wb[1]) < self.WB_R):
-                self.wb = (w[0], w[1]); self.lock(w[0], w[1]); return out()
+                self.wb = (w[0], w[1]); self.lock(w[0], w[1]); self._learn_shape(w, t); return out()
             # 找不到白色图形才用 YOLO；开头 LAG2 秒内没有足够的历史帧，叠出来的图全是乱检测，不用
             strong = [d for d in D if d[2] >= self.LOCK_C] if t - self.t0 >= LAG2 else []
             if strong and self.wb is None: d = max(strong, key=lambda d: d[2]); self.lock(d[0], d[1])
             return out()
+        if self.sh is None and self.tpl is not None: self._fit_spin()
         if not self.have:
             if D: d = max(D, key=lambda d: d[2]); self.lock(d[0], d[1])
             return out()
@@ -409,7 +415,7 @@ class StayTracker(SimpleYoloTracker):
         d = max(cand, key=lambda d: d[2] - self.NEAR_W * dist(d) / max(self.radius, 1) * 0.5)
         if self.pend is not None and np.hypot(d[0] - self.pend[0], d[1] - self.pend[1]) < 30: self.pend = (d[0], d[1], self.pend[2] + 1)
         else: self.pend = (d[0], d[1], 1)
-        if self.pend[2] >= self.CONF_N or d[2] >= self.HIGHC:   # 看见了（连着几帧，或者很确定）：过去
+        if (self.pend[2] >= self.CONF_N or d[2] >= self.HIGHC) and self._like(d, t, self.SH_LOST):   # 看见了（连着几帧，或者很确定），轮廓也像：过去
             self.x, self.y = float(np.clip(d[0], 0, self.W - 1)), float(np.clip(d[1], 0, self.H - 1))
             self.lost_t = 0.0; self.pend = None; self.miss = 0; self.radius = G
             self._seen(t, x0, y0)
@@ -425,3 +431,58 @@ class StayTracker(SimpleYoloTracker):
                 if v > self.VMAX: self.vx *= self.VMAX / v; self.vy *= self.VMAX / v
             else: self.vx = self.vy = 0.0
         self.seen_t = t
+    # ---- 轮廓吻合度（2026-12-08，用户的思路）----
+    # 倒计时时记下白色图形的轮廓，量出它每一刻转到的角度（所有录像都是顺时针约 115 度/秒，匀速）；
+    # 之后图形隐身了，要在几个候选里挑时，按转速算出它现在应该转到的角度，看每个候选位置的运动图边缘跟这个轮廓有多吻合。
+    # 运动图 = 当前帧和叠帧里对齐好的前一帧（LAG1）相减。录像回放：在"真目标和诱饵同时被检测到"的帧里，
+    # 只看置信度挑对 59%，置信度 + 轮廓吻合度挑对 79%；单看吻合度分真目标/诱饵 AUC 0.72~0.79（置信度 0.61~0.68）。
+    # 用法是否决：要移到新候选（跟丢后找回 / 换目标 / 找回后继续找）时，候选的吻合度要比当前位置高 SH_* 才过去。
+    def _learn_shape(self, w, t):
+        m = w[3]; cx, cy = w[0] / 2, w[1] / 2
+        self.nwb += 1
+        if self.tpl is None:
+            if self.nwb < 3: return                     # 开头几帧白色图形可能还没稳
+            cs, _ = cv2.findContours(m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+            if not cs: return
+            C = max(cs, key=len)[:, 0, :].astype(np.float64); C = C[::max(1, len(C) // 160)]
+            nb = np.roll(C, -2, 0) - np.roll(C, 2, 0); N = np.stack([nb[:, 1], -nb[:, 0]], 1)
+            N /= np.linalg.norm(N, axis=1, keepdims=True) + 1e-9
+            self.tpl = dict(P=(C - [cx, cy]) * 2, N=N, crop=self._crop(m, cx, cy)); self.angs = [(t, 0.0)]; return
+        # 量角度：把模板转不同角度，和这一帧的白色图形比重合度
+        cur = self._crop(m, cx, cy); t0, a0 = self.angs[-1]; pred = a0 + self.SH_RATE * (t - t0); best = None
+        for a in np.arange(pred - 15, pred + 15.1, 1.5):
+            r = cv2.warpAffine(self.tpl["crop"], cv2.getRotationMatrix2D((60.0, 60.0), float(a), 1.0), (120, 120), flags=cv2.INTER_NEAREST)
+            iou = (r & cur).sum() / max((r | cur).sum(), 1)
+            if best is None or iou > best[0]: best = (iou, a)
+        if best[0] > 0.75: self.angs.append((t, best[1]))
+    @staticmethod
+    def _crop(m, cx, cy):
+        M = np.float32([[1, 0, 60 - cx], [0, 1, 60 - cy]])
+        return cv2.warpAffine(m, M, (120, 120), flags=cv2.INTER_NEAREST)
+    def _fit_spin(self):
+        """倒计时结束：用量到的角度拟合转速；量得太少或者不像（不在 70~160 度/秒之间）就用 SH_RATE"""
+        A = np.array(self.angs)
+        if len(A) >= 6:
+            r, b = np.polyfit(A[:, 0], A[:, 1], 1)
+            if -160 <= r <= -70: self.sh = (r, b); return
+        t0, a0 = A[-1]; self.sh = (self.SH_RATE, a0 - self.SH_RATE * t0)
+    def _like(self, d, t, margin):
+        """候选 d 的轮廓吻合度比鼠标现在的位置高 margin 以上（跟丢时现在的位置就是背景，相当于每帧自动扣掉背景水平）。
+        还没有轮廓（倒计时没量到）或者 margin 是 None：不检查"""
+        if margin is None or self.sh is None or self._st is None: return True
+        return self._shape(d, t) - self._shape((self.x, self.y), t) >= margin
+    def _shape(self, d, t, R=6, DA=4.0):
+        """位置 d 上的轮廓吻合度（数值大约 2.5~4，越大越像）"""
+        if self.sh is None or self._st is None: return 0.0
+        if self._sg is None:   # 这一帧的运动图梯度，只算一次
+            st = self._st.astype(np.float32)
+            g = cv2.GaussianBlur(np.abs(st[..., 0] - st[..., 1]), (0, 0), 2.0)
+            gx = cv2.Sobel(g, cv2.CV_32F, 1, 0); gy = cv2.Sobel(g, cv2.CV_32F, 0, 1); mag = np.sqrt(np.hypot(gx, gy) + 1e-3)
+            self._sg = (gx / mag, gy / mag)
+        gx, gy = self._sg; H, W = gx.shape; a0 = self.sh[0] * t + self.sh[1]; xs = np.arange(-R, R + 1, 2); best = 0.0
+        for a in np.arange(a0 - DA, a0 + DA + 0.1, 2.0):
+            M = cv2.getRotationMatrix2D((0.0, 0.0), float(a), 1.0)[:, :2]; Pr = self.tpl["P"] @ M.T; Nr = self.tpl["N"] @ M.T
+            Xi = np.clip(np.round(d[0] + xs[None, :, None] + Pr[None, None, :, 0]).astype(int), 0, W - 1)
+            Yi = np.clip(np.round(d[1] + xs[:, None, None] + Pr[None, None, :, 1]).astype(int), 0, H - 1)
+            best = max(best, float(np.abs(gx[Yi, Xi] * Nr[None, None, :, 0] + gy[Yi, Xi] * Nr[None, None, :, 1]).mean(2).max()))
+        return best
